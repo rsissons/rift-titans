@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Rift Titans">
+<meta name="theme-color" content="#0b1018">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-512.png">
+<link rel="icon" href="icon-512.png">
+<title>Rift Titans</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="game"></div>
+<div id="vignette"></div>
+<div id="touch"></div>
+
+<div id="hud" class="hidden">
+  <div id="hudTL" class="panel">
+    <div class="row"><span class="lbl">HULL</span><div class="bar"><div id="hpFill"></div></div></div>
+    <div class="row"><span class="lbl">POWER</span><div class="bar power"><div id="enFill"></div></div></div>
+    <div class="row small"><span>CORES <b id="cores">0/6</b></span><span>KAIJU <b id="kills">0</b></span></div>
+  </div>
+  <div id="objective" class="panel"><span id="objText"></span> <b id="objDist"></b></div>
+  <div id="bossBar" class="panel hidden"><span id="bossName">LEVIATHAN</span><div class="bar"><div id="bossFill"></div></div></div>
+  <div id="targetInfo" class="panel hidden"><span id="tName"></span><div class="bar"><div id="tFill"></div></div></div>
+  <canvas id="radar" width="150" height="150"></canvas>
+  <div id="smallBtns">
+    <button id="btnMap" class="sbtn">MAP</button>
+    <button id="btnPause" class="sbtn">II</button>
+  </div>
+  <div id="marker"><div class="dia"></div><b id="markerDist"></b></div>
+  <div id="warn" class="hidden">BLOCK!</div>
+  <div id="toast"></div>
+  <button id="btnPunch" class="act">PUNCH</button>
+  <button id="btnSword" class="act">SWORD</button>
+  <button id="btnBlast" class="act">ION<br>BLAST<i id="chargeRing"></i></button>
+  <button id="btnBlock" class="act">BLOCK</button>
+  <div id="stickBase"><div id="stickKnob"></div></div>
+  <div id="stickHint">WALK</div>
+  <div id="aimHint">DRAG TO LOOK</div>
+</div>
+
+<div id="menu" class="screen">
+  <div class="card">
+    <h1>RIFT<span>TITANS</span></h1>
+    <p class="tag">Giant monsters are coming out of the Rift. Pilot the Titan and save the city.</p>
+    <div class="diff">
+      <button data-d="easy" class="on">EASY</button>
+      <button data-d="hard">HARD</button>
+    </div>
+    <button id="btnPlay" class="big">PLAY</button>
+    <div class="how">
+      <div><b>PUNCH</b>tap fast for a 3-hit combo</div>
+      <div><b>SWORD</b>big swing, uses power</div>
+      <div><b>ION BLAST</b>hold to charge, let go to fire</div>
+      <div><b>BLOCK</b>hold it when a kaiju glows red</div>
+    </div>
+  </div>
+</div>
+
+<div id="pauseMenu" class="screen hidden">
+  <div class="card">
+    <h2>PAUSED</h2>
+    <button id="btnResume" class="big">RESUME</button>
+    <button id="btnQuit" class="mid">QUIT TO TITLE</button>
+  </div>
+</div>
+
+<div id="deadMenu" class="screen hidden">
+  <div class="card">
+    <h2>TITAN DOWN!</h2>
+    <p class="tag">Block when a kaiju glows red, and grab green repair beams when you're hurt.</p>
+    <button id="btnRetry" class="big">TRY AGAIN</button>
+  </div>
+</div>
+
+<div id="mapOverlay" class="screen hidden">
+  <canvas id="mapCanvas" width="640" height="640"></canvas>
+  <div class="legend"><span class="me">You</span><span class="en">Kaiju</span><span class="co">Power core</span><span class="ar">Repair</span><span class="ms">Power</span> &nbsp; Tap to close</div>
+</div>
+
+<div id="rotate" class="screen"><div class="card"><h2>TURN THE TABLET SIDEWAYS</h2></div></div>
+
+<script type="module" src="game.js"></script>
+</body>
+</html>

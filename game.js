@@ -680,59 +680,176 @@ const input = { mx: 0, my: 0, dx: 0, dy: 0, punch: false, sword: false, blast: f
 
 // ---------------------------------------------------------------- sound
 const Snd = {
-  ctx: null,
+  // Everything is synthesized live with Web Audio (no sound files). Signal path:
+  // each sound -> optional stereo pan -> dry bus, plus a send to a generated reverb -> master (mute) -> compressor -> speakers
+  ctx: null, _a: new V3(), _b: new V3(), nextThunder: 0,
   init() {
     if (this.ctx) { this.ctx.resume(); return; }
     const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
-    this.ctx = new C();
-    const len = this.ctx.sampleRate, b = this.ctx.createBuffer(1, len, len), d = b.getChannelData(0);
-    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
-    this.noise = b; this.master = this.ctx.createGain(); this.master.gain.value = this.muted ? 0 : 0.6; this.master.connect(this.ctx.destination);
-    // reactor hum: two detuned saws through a low-pass, swelling with speed and when the blaster charges
-    const c = this.ctx; this.humF = c.createBiquadFilter(); this.humF.type = 'lowpass'; this.humF.frequency.value = 180; this.humF.Q.value = 4;
+    const c = this.ctx = new C(), sr = c.sampleRate;
+    const nb = c.createBuffer(1, sr * 2, sr), nd = nb.getChannelData(0);
+    for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+    this.noise = nb;
+    const comp = c.createDynamicsCompressor();
+    comp.threshold.value = -16; comp.knee.value = 12; comp.ratio.value = 4; comp.attack.value = 0.004; comp.release.value = 0.25;
+    comp.connect(c.destination);
+    this.master = c.createGain(); this.master.gain.value = this.muted ? 0 : 0.75; this.master.connect(comp);
+    this.dry = c.createGain(); this.dry.connect(this.master);
+    // reverb: 2.4 s of decaying stereo noise as the impulse, like a big open harbor
+    const len = Math.floor(sr * 2.4), ir = c.createBuffer(2, len, sr);
+    for (let ch = 0; ch < 2; ch++) { const d = ir.getChannelData(ch); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2); }
+    this.verb = c.createConvolver(); this.verb.buffer = ir;
+    const wet = c.createGain(); wet.gain.value = 0.55; this.verb.connect(wet); wet.connect(this.master);
+    // reactor hum: two detuned saws through a low-pass, swelling with speed; plus a whine that climbs while the blaster charges
+    this.humF = c.createBiquadFilter(); this.humF.type = 'lowpass'; this.humF.frequency.value = 180; this.humF.Q.value = 4;
     this.humG = c.createGain(); this.humG.gain.value = 0;
     this.humO = [48, 48.6, 96.3].map((f, i) => { const o = c.createOscillator(); o.type = i === 2 ? 'sine' : 'sawtooth'; o.frequency.value = f; o.connect(this.humF); o.start(); return o; });
-    this.humF.connect(this.humG); this.humG.connect(this.master);
+    this.humF.connect(this.humG); this.humG.connect(this.dry);
+    this.whine = c.createOscillator(); this.whine.type = 'triangle'; this.whine.frequency.value = 250;
+    this.whineG = c.createGain(); this.whineG.gain.value = 0; this.whine.connect(this.whineG); this.whineG.connect(this.dry);
+    const ws = c.createGain(); ws.gain.value = 0.3; this.whineG.connect(ws); ws.connect(this.verb); this.whine.start();
+    // background: rain hiss, rolling waves, and distant thunder now and then
+    const loop = (type, freq, q, vol) => {
+      const s = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain();
+      s.buffer = this.noise; s.loop = true; f.type = type; f.frequency.value = freq; f.Q.value = q; g.gain.value = vol;
+      s.connect(f); f.connect(g); g.connect(this.dry); s.start(0, Math.random() * 2); return g;
+    };
+    loop('highpass', 3200, 0.5, 0.035);
+    const waves = loop('lowpass', 420, 0.7, 0.05);
+    const lfo = c.createOscillator(), lg = c.createGain(); lfo.frequency.value = 0.11; lg.gain.value = 0.035; lfo.connect(lg); lg.connect(waves.gain); lfo.start();
+    this.nextThunder = c.currentTime + 8 + Math.random() * 10;
   },
   muted: localStorage.getItem('rt-muted') === '1',
-  setMuted(m) { this.muted = m; localStorage.setItem('rt-muted', m ? '1' : '0'); if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.6, this.ctx.currentTime, 0.05); },
+  setMuted(m) { this.muted = m; localStorage.setItem('rt-muted', m ? '1' : '0'); if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.75, this.ctx.currentTime, 0.05); },
+  // left/right placement from where the sound is relative to the camera
+  pan(p) {
+    const d = this._a.copy(p).sub(camera.position), l = d.length(); if (l < 1) return 0;
+    return clamp(d.dot(this._b.set(1, 0, 0).applyQuaternion(camera.quaternion)) / l, -1, 1) * 0.8;
+  },
+  vol(p) { return clamp(1 - p.distanceTo(P.pos) / 400, 0, 1); },
+  out(node, o) {
+    const c = this.ctx; let n = node;
+    if (o.pan && c.createStereoPanner) { const sp = c.createStereoPanner(); sp.pan.value = clamp(o.pan, -1, 1); n.connect(sp); n = sp; }
+    n.connect(this.dry);
+    if (o.wet) { const s = c.createGain(); s.gain.value = o.wet; n.connect(s); s.connect(this.verb); }
+  },
+  // filter spec: [type, startHz, endHz, Q, midHz]; midHz makes the sweep go up then down (a mouth opening and closing)
+  filt(t, dur, spec) {
+    const f = this.ctx.createBiquadFilter(), [type, f0, f1, q = 1, mid] = spec;
+    f.type = type; f.Q.value = q; f.frequency.setValueAtTime(f0, t);
+    if (mid) { f.frequency.linearRampToValueAtTime(mid, t + dur * 0.35); f.frequency.linearRampToValueAtTime(f1, t + dur); }
+    else if (f1 !== f0) f.frequency.exponentialRampToValueAtTime(Math.max(30, f1), t + dur);
+    return f;
+  },
+  env(g, t, vol, attack, dur) { g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + attack); g.gain.exponentialRampToValueAtTime(0.0005, t + dur); },
+  tone(type, f0, f1, dur, vol, o = {}) {
+    const c = this.ctx; if (!c || vol < 0.004) return;
+    const t = c.currentTime + (o.delay || 0), osc = c.createOscillator(), g = c.createGain();
+    osc.type = type; osc.frequency.setValueAtTime(f0, t); osc.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+    if (o.vib) {   // vibrato: wobbles the pitch, turns a buzz into a growl
+      const l = c.createOscillator(), lg = c.createGain(); l.frequency.value = o.vibRate || 6; lg.gain.value = f0 * o.vib;
+      l.connect(lg); lg.connect(osc.frequency); l.start(t); l.stop(t + dur + 0.05);
+    }
+    let last = osc; if (o.filter) { const f = this.filt(t, dur, o.filter); osc.connect(f); last = f; }
+    this.env(g, t, vol, o.attack || 0.004, dur); last.connect(g); this.out(g, o);
+    osc.start(t); osc.stop(t + dur + 0.05);
+  },
+  burst(dur, vol, f0, f1, type = 'lowpass', o = {}) {
+    const c = this.ctx; if (!c || vol < 0.004) return;
+    const t = c.currentTime + (o.delay || 0), s = c.createBufferSource(), g = c.createGain(), f = this.filt(t, dur, [type, f0, f1, o.q || 1]);
+    s.buffer = this.noise; s.connect(f); f.connect(g);
+    this.env(g, t, vol, o.attack || 0.003, dur); this.out(g, o);
+    s.start(t, Math.random() * 1.2); s.stop(t + dur + 0.05);
+  },
+  // called every frame: hum, charge whine, and the thunder timer
   hum(speed, charge, on) {
     if (!this.humG) return;
-    const t = this.ctx.currentTime, k = clamp(speed / 18, 0, 1);
+    const c = this.ctx, t = c.currentTime, k = clamp(speed / 18, 0, 1);
     this.humG.gain.setTargetAtTime(on ? 0.045 + 0.04 * k + 0.05 * charge : 0, t, 0.15);
     this.humF.frequency.setTargetAtTime(160 + 260 * k + 900 * charge, t, 0.2);
     this.humO.forEach((o, i) => o.frequency.setTargetAtTime([48, 48.6, 96.3][i] * (1 + 0.25 * k + 0.6 * charge), t, 0.2));
+    this.whineG.gain.setTargetAtTime(on && charge > 0 ? 0.015 + 0.05 * charge : 0, t, 0.05);
+    this.whine.frequency.setTargetAtTime(260 + 1700 * charge * charge, t, 0.05);
+    if (t > this.nextThunder) { this.thunder(); this.nextThunder = t + 18 + Math.random() * 25; }
   },
-  thrust() { this.burst(0.55, 0.32, 1800, 140); this.tone('sawtooth', 90, 45, 0.5, 0.12); },
-  boom() { this.burst(0.9, 0.45, 500, 40); this.tone('sine', 70, 28, 0.8, 0.45); },
-  tone(type, f0, f1, dur, vol) {
-    const c = this.ctx; if (!c || vol < 0.005) return;
-    const t = c.currentTime, o = c.createOscillator(), g = c.createGain();
-    o.type = type; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
-    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + 0.02);
+  thunder() {
+    const pan = Math.random() * 1.4 - 0.7;
+    this.burst(0.4, 0.07, 1400, 300, 'lowpass', { pan, wet: 0.6 });
+    this.burst(4, 0.22, 220, 45, 'lowpass', { pan, wet: 0.7, attack: 0.5, delay: 0.25 });
   },
-  burst(dur, vol, f0, f1, type = 'lowpass') {
-    const c = this.ctx; if (!c || vol < 0.005) return;
-    const t = c.currentTime, s = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain();
-    s.buffer = this.noise; f.type = type; f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(Math.max(30, f1), t + dur);
-    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    s.connect(f); f.connect(g); g.connect(this.master); s.start(t); s.stop(t + dur + 0.02);
+  // ---- the Titan
+  titanStep(water) {
+    this.tone('sine', 58, 26, 0.45, 0.42, { wet: 0.12 });                                   // weight hitting the ground
+    this.burst(0.2, 0.2, 420, 70, 'lowpass', { wet: 0.12 });
+    this.tone('triangle', 331, 318, 0.18, 0.05, { wet: 0.3, delay: 0.01 });                // metal foot clank (out-of-tune partials sound like steel)
+    this.tone('triangle', 497, 480, 0.13, 0.035, { wet: 0.3, delay: 0.01 });
+    this.tone('sawtooth', 380, 720, 0.22, 0.03, { filter: ['bandpass', 600, 1000, 5], delay: 0.06, attack: 0.04 });   // knee servo
+    if (water) this.burst(0.55, 0.22, 2400, 400, 'bandpass', { wet: 0.25 });
   },
-  vol(p) { return clamp(1 - p.distanceTo(P.pos) / 400, 0, 1); },
-  whoosh() { this.burst(0.25, 0.25, 700, 2600, 'bandpass'); },
-  punch() { this.burst(0.3, 0.55, 700, 60); this.tone('sine', 130, 45, 0.3, 0.5); },
-  slash() { this.burst(0.35, 0.35, 3000, 600, 'bandpass'); this.tone('sawtooth', 900, 300, 0.25, 0.12); },
-  clang() { this.tone('square', 760, 640, 0.25, 0.15); this.burst(0.2, 0.3, 4000, 1500, 'highpass'); },
-  zap() { this.tone('sawtooth', 2200, 220, 0.4, 0.22); this.burst(0.3, 0.2, 3000, 800, 'bandpass'); },
-  charge() { this.tone('sine', 200, 900, 1.0, 0.1); },
-  roar(p) { const v = this.vol(p); this.tone('sawtooth', 150, 60, 1.4, 0.32 * v); this.tone('sawtooth', 155, 58, 1.4, 0.2 * v); this.burst(1.4, 0.35 * v, 900, 150); },
   step(v = 0.3) { this.tone('sine', 60, 30, 0.22, v); this.burst(0.15, v * 0.4, 300, 60); },
-  splash(v = 0.2) { this.burst(0.4, v, 2500, 500, 'bandpass'); },
-  hurt() { this.tone('square', 180, 80, 0.2, 0.15); this.burst(0.3, 0.35, 900, 80); },
-  pickup() { [523, 659, 784].forEach((f, i) => setTimeout(() => this.tone('triangle', f, f, 0.12, 0.2), i * 80)); },
-  core() { [523, 659, 784, 1046, 1318].forEach((f, i) => setTimeout(() => this.tone('triangle', f, f, 0.18, 0.22), i * 90)); },
-  alarm() { this.tone('square', 880, 880, 0.15, 0.12); setTimeout(() => this.tone('square', 660, 660, 0.15, 0.12), 180); },
+  thrust() { this.burst(0.6, 0.32, 1800, 140, 'lowpass', { wet: 0.3 }); this.tone('sawtooth', 90, 45, 0.5, 0.12, { filter: ['lowpass', 900, 200] }); },
+  whoosh() { this.burst(0.25, 0.25, 700, 2600, 'bandpass', { q: 1.5 }); },
+  punch(big) {
+    this.tone('sine', 140, 42, 0.34, 0.55, { wet: 0.2 });                                   // thump
+    this.burst(0.05, 0.4, 6000, 2500, 'highpass');                                          // crack
+    this.burst(0.28, 0.4, 900, 60, 'lowpass', { wet: 0.2 });
+    [523, 811, 1187].forEach((f, i) => this.tone('triangle', f, f * 0.97, 0.55 - i * 0.12, 0.045, { wet: 0.45 }));   // steel ring
+    if (big) this.boom();
+  },
+  swordOn() {
+    this.tone('sawtooth', 70, 190, 0.5, 0.1, { filter: ['lowpass', 300, 2000, 3], attack: 0.06, wet: 0.3 });   // ignite hum rising
+    this.burst(0.55, 0.12, 5000, 3200, 'highpass', { attack: 0.03 });                        // sizzle
+    this.whoosh();
+  },
+  slash() {
+    this.burst(0.35, 0.35, 3000, 600, 'bandpass', { wet: 0.25 });
+    this.tone('sawtooth', 900, 260, 0.3, 0.12, { wet: 0.3 });
+    this.burst(0.3, 0.16, 7500, 3500, 'highpass');
+    this.tone('sine', 120, 45, 0.25, 0.35);
+  },
+  charge() { this.tone('sine', 180, 520, 0.3, 0.07); },
+  zap() {   // ion blast discharge
+    this.tone('sawtooth', 2000, 140, 0.45, 0.2, { wet: 0.4 });
+    this.tone('sine', 95, 28, 0.9, 0.55, { wet: 0.4 });
+    this.burst(0.65, 0.35, 2500, 120, 'lowpass', { wet: 0.5 });
+    this.burst(0.15, 0.22, 8000, 3000, 'highpass');
+  },
+  clang() {   // block: hydraulic hiss and a big steel clang
+    this.burst(0.45, 0.2, 7000, 2500, 'highpass', { attack: 0.01 });
+    [620, 934, 1408, 2050].forEach((f, i) => this.tone('triangle', f, f * 0.98, 0.75 - i * 0.12, 0.09 - i * 0.015, { wet: 0.4 }));
+    this.tone('sine', 110, 55, 0.22, 0.3);
+  },
+  hurt() {
+    this.tone('square', 170, 70, 0.25, 0.12, { filter: ['lowpass', 1200, 400] });
+    this.burst(0.35, 0.4, 1100, 70, 'lowpass', { wet: 0.2 });
+    this.tone('sine', 90, 35, 0.4, 0.4);
+    this.burst(0.2, 0.14, 2600, 1200, 'bandpass', { q: 3 });                                  // armor crunch
+  },
+  // ---- kaiju and the world
+  boom(p) {
+    const v = p ? this.vol(p) : 1, pan = p ? this.pan(p) : 0;
+    this.burst(1.0, 0.45 * v, 600, 40, 'lowpass', { wet: 0.5, pan });
+    this.tone('sine', 70, 26, 1.0, 0.5 * v, { wet: 0.4, pan });
+  },
+  kStep(p, s) {
+    const v = this.vol(p), pan = this.pan(p);
+    this.tone('sine', 50 / Math.sqrt(s), 22, 0.6, 0.4 * v, { pan, wet: 0.25 });
+    this.burst(0.35, 0.22 * v, 260, 40, 'lowpass', { pan, wet: 0.25 });
+  },
+  // each kaiju type has its own voice: [pitch Hz, length s, vibrato depth, vibrato speed]
+  ROARS: { crawler: [175, 1.2, 0.08, 9], brute: [95, 1.7, 0.05, 6], spitter: [130, 1.5, 0.12, 13], boss: [60, 2.6, 0.045, 4.5] },
+  roar(p, type) {
+    const v = this.vol(p) * (type === 'boss' ? 1.9 : 1.5); if (v < 0.03) return;
+    const [f, dur, vib, rate] = this.ROARS[type] || this.ROARS.brute, o = { pan: this.pan(p), wet: 0.45, attack: 0.12 };
+    this.tone('sawtooth', f, f * 0.6, dur, 0.3 * v, { ...o, vib, vibRate: rate, filter: ['bandpass', 380, 260, 2.5, 950] });
+    this.tone('sawtooth', f * 1.51, f * 0.85, dur, 0.14 * v, { ...o, vib: vib * 1.4, vibRate: rate * 1.3, filter: ['bandpass', 500, 300, 3, 1300] });
+    this.tone('square', f / 2, f * 0.3, dur, 0.12 * v, { ...o, filter: ['lowpass', 300, 150] });
+    this.burst(dur, 0.25 * v, 1400, 250, 'bandpass', { ...o, attack: 0.08 });               // breath
+  },
+  splash(v = 0.2) { this.burst(0.45, v, 2500, 500, 'bandpass', { wet: 0.2 }); },
+  pickup() { [523, 659, 784].forEach((f, i) => this.tone('triangle', f, f, 0.14, 0.2, { delay: i * 0.08, wet: 0.3 })); },
+  core() { [523, 659, 784, 1046, 1318].forEach((f, i) => this.tone('triangle', f, f, 0.2, 0.22, { delay: i * 0.09, wet: 0.35 })); },
+  alarm() { this.tone('square', 880, 880, 0.15, 0.12, { wet: 0.3 }); this.tone('square', 660, 660, 0.15, 0.12, { delay: 0.18, wet: 0.3 }); },
 };
 
 // ---------------------------------------------------------------- helpers
@@ -821,7 +938,7 @@ function startAct(name) {
   const k = nearestKaiju(D.autoFace);
   const gap = k ? dist2D(k.pos, P.pos) - k.r - (A.reach - 4) : 0;
   P.act = { name, A, t: 0, hitDone: false, lunge: clamp(gap, 0, 32) };
-  if (name === 'sword') { P.m.sword.visible = true; Snd.whoosh(); } else Snd.whoosh();
+  if (name === 'sword') { P.m.sword.visible = true; Snd.swordOn(); } else Snd.whoosh();
   if (P.act.lunge > 4) { Snd.thrust(); exhaust(1, true); shockwave(P.pos.clone().setY(Math.max(P.pos.y, WATER_Y) + 1), '#8fdcff', 14); }
 }
 function pressPunch() {
@@ -848,7 +965,7 @@ function resolveHit(A) {
       any = true;
     }
   }
-  if (any) { hitStop = A === ACTS.upper || A === ACTS.sword ? 0.09 : 0.05; if (A === ACTS.sword) Snd.slash(); else Snd.punch(); if (!A.cost) P.energy = Math.min(100, P.energy + 6); }
+  if (any) { hitStop = A === ACTS.upper || A === ACTS.sword ? 0.09 : 0.05; if (A === ACTS.sword) Snd.slash(); else Snd.punch(A === ACTS.upper); if (!A.cost) P.energy = Math.min(100, P.energy + 6); }
 }
 function updateAct(dt) {
   const a = P.act; if (!a) return;
@@ -909,7 +1026,7 @@ function spawnKaiju(type, x, z) {
     r: 3.2 * T.s, cy: 5 * T.s, alive: true, state: 'rise', t: 0, atk: null, cool: rnd(1, 2), stun: 0, kb: new V3(), phase: 0, lastStep: 0, dying: 0,
   };
   scene.add(m.root); kaiju.push(k);
-  Snd.roar(k.pos);
+  Snd.roar(k.pos, type);
   return k;
 }
 function hurtKaiju(k, dmg, kb, stun) {
@@ -921,7 +1038,7 @@ function hurtKaiju(k, dmg, kb, stun) {
     k.alive = false; k.dying = 3; P.kills++;
     impact(center(k), 3 * k.T.s, k.T.glow);
     shockwave(center(k), k.T.glow, 10 * k.T.s);
-    Snd.roar(k.pos);
+    Snd.roar(k.pos, k.type); Snd.boom(k.pos);
     if (k.type === 'boss') { bossBeaten = true; toast('LEVIATHAN DEFEATED! The city is safe!', 5); }
   }
 }
@@ -954,7 +1071,7 @@ function updateKaiju(k, dt) {
     k.pos.y = Math.min(g, k.pos.y + 7 * dt * T.s);
     m.jaw.rotation.x = 0.5;
     if (Math.random() < 0.4) splash(k.pos, 3 * T.s);
-    if (k.pos.y >= g) { k.state = 'hunt'; m.jaw.rotation.x = 0; shockwave(new V3(k.pos.x, WATER_Y + 0.5, k.pos.z), T.glow, 12 * T.s); Snd.boom(); shake = Math.max(shake, 0.5 * Snd.vol(k.pos)); }
+    if (k.pos.y >= g) { k.state = 'hunt'; m.jaw.rotation.x = 0; shockwave(new V3(k.pos.x, WATER_Y + 0.5, k.pos.z), T.glow, 12 * T.s); Snd.boom(k.pos); shake = Math.max(shake, 0.5 * Snd.vol(k.pos)); }
     if (m.glb) { kAnim(m, 'roar'); m.mixer.update(dt); }
     m.root.position.copy(k.pos); m.root.rotation.y = k.yaw;
     return;
@@ -1028,7 +1145,7 @@ function updateKaiju(k, dt) {
   }
   m.tail.forEach((s, i) => { s.rotation.y = Math.sin(clock * 2.2 - i * 0.7) * 0.22; s.rotation.x = -0.09; });
   const st = Math.sign(Math.sin(k.phase * 2));
-  if (st !== k.lastStep && Math.abs(speed) > 2) { k.lastStep = st; const v = Snd.vol(k.pos); Snd.step(0.25 * v); if (inWater(k.pos.x, k.pos.z)) splash(k.pos, 2 * T.s); shake = Math.max(shake, 0.25 * v * T.s / 3); }
+  if (st !== k.lastStep && Math.abs(speed) > 2) { k.lastStep = st; const v = Snd.vol(k.pos); Snd.kStep(k.pos, T.s); if (inWater(k.pos.x, k.pos.z)) splash(k.pos, 2 * T.s); shake = Math.max(shake, 0.25 * v * T.s / 3); }
   if (!k.atk || k.atk.kind !== 'tail') m.root.rotation.y = k.yaw;
   m.root.position.copy(k.pos);
 }
@@ -1131,7 +1248,7 @@ function updatePlayer(dt) {
   P.phase += speed * dt * 0.16;
   legAnim(P.m, P.phase, clamp(speed / 6, 0, 1), P.m.hipY);
   const st = Math.sign(Math.sin(P.phase * 2));
-  if (st !== P.lastStep && speed > 2) { P.lastStep = st; Snd.step(0.35); shake = Math.max(shake, 0.15); if (inWater(P.pos.x, P.pos.z)) { splash(P.pos, 3); Snd.splash(); } }
+  if (st !== P.lastStep && speed > 2) { P.lastStep = st; const wet = inWater(P.pos.x, P.pos.z); Snd.titanStep(wet); shake = Math.max(shake, 0.15); if (wet) splash(P.pos, 3); }
   updateAct(dt);
   poseArms(dt, speed);
   P.m.root.position.copy(P.pos); P.m.root.rotation.y = P.yaw;
@@ -1429,4 +1546,4 @@ resetPlayer();
 requestAnimationFrame(frame);
 
 // test hook for automated checks
-window.__RT = { P, input, Q, renderer, scene, camera, get particles() { return particles; }, get kaiju() { return kaiju; }, get state() { return state; }, get wave() { return wave; }, spawnKaiju, pressPunch, pressSword, hurtKaiju, groundAt };
+window.__RT = { P, input, Q, Snd, renderer, scene, camera, get particles() { return particles; }, get kaiju() { return kaiju; }, get state() { return state; }, get wave() { return wave; }, spawnKaiju, pressPunch, pressSword, hurtKaiju, groundAt };

@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>model joints</title>
+<style>body{margin:0;background:#222;color:#fff;font:12px sans-serif}canvas{display:block}</style>
+<script type="importmap">{ "imports": { "three": "../vendor/three.module.js" } }</script>
+</head><body>
+<script type="module">
+// Dev tool: front and side orthographic views of the model with a 0.1-unit grid, to place the rig's joints.
+import * as THREE from '../vendor/three.module.js';
+import { GLTFLoader } from '../vendor/addons/loaders/GLTFLoader.js';
+const W = 1100, H = 1000;
+const r = new THREE.WebGLRenderer({ antialias: true }); r.setSize(W, H); document.body.appendChild(r.domElement);
+r.setScissorTest(true);
+const scene = new THREE.Scene(); scene.background = new THREE.Color('#2a2a2a');
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2.5));
+const d = new THREE.DirectionalLight(0xffffff, 2); d.position.set(1, 2, 3); scene.add(d);
+const grid = new THREE.Group(); scene.add(grid);
+const lm = new THREE.LineBasicMaterial({ color: '#ff4040', transparent: true, opacity: 0.5 }), lm2 = new THREE.LineBasicMaterial({ color: '#40ff40', transparent: true, opacity: 0.35 });
+for (let v = -1; v <= 1.001; v += 0.1) {
+  const strong = Math.abs(Math.round(v * 10) % 5) === 0;
+  const g = (a, b, m) => grid.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([a, b]), m));
+  g(new THREE.Vector3(-1, v, 0.9), new THREE.Vector3(1, v, 0.9), strong ? lm : lm2);   // horizontal lines, front view
+  g(new THREE.Vector3(v, -1, 0.9), new THREE.Vector3(v, 1, 0.9), strong ? lm : lm2);   // vertical, front view
+  g(new THREE.Vector3(0.9, v, -1), new THREE.Vector3(0.9, v, 1), strong ? lm : lm2);   // side view
+  g(new THREE.Vector3(0.9, -1, v), new THREE.Vector3(0.9, 1, v), strong ? lm : lm2);
+}
+const front = new THREE.OrthographicCamera(-1.05, 1.05, 1.05, -1.05, 0.1, 10); front.position.set(0, 0, 3);
+const side = new THREE.OrthographicCamera(-1.05, 1.05, 1.05, -1.05, 0.1, 10); side.position.set(3, 0, 0); side.lookAt(0, 0, 0);
+const file = new URLSearchParams(location.search).get('m') || 'mech.glb';
+new GLTFLoader().load('../models/' + file, (g) => {
+  const box = new THREE.Box3().setFromObject(g.scene), size = box.getSize(new THREE.Vector3());
+  const k = 1.9 / size.y; g.scene.scale.setScalar(k);   // normalise to 1.9 tall, centred, like the mech
+  const b2 = new THREE.Box3().setFromObject(g.scene), c = b2.getCenter(new THREE.Vector3()); g.scene.position.sub(c);
+  console.log('size', size.toArray().map((v) => v.toFixed(3)).join(','), 'scale', k.toFixed(3), 'anims', g.animations.map((a) => a.name).join(','));
+  scene.add(g.scene);
+  const draw = () => {
+    r.setViewport(0, 0, 550, 550 * 1); r.setScissor(0, 0, 550, 550); r.render(scene, front);
+    r.setViewport(550, 0, 550, 550); r.setScissor(550, 0, 550, 550); r.render(scene, side);
+    document.title = 'ready';
+  };
+  draw();
+});
+</script>
+</body></html>

@@ -1,5 +1,12 @@
 // Rift Titans: giant robot vs kaiju brawler. Touch-first, Three.js, no build step.
 import * as THREE from './vendor/three.module.js';
+import { EffectComposer } from './vendor/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from './vendor/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from './vendor/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from './vendor/addons/postprocessing/OutputPass.js';
+import { RoundedBoxGeometry } from './vendor/addons/geometries/RoundedBoxGeometry.js';
+import { GLTFLoader } from './vendor/addons/loaders/GLTFLoader.js';
+import * as SkeletonUtils from './vendor/addons/utils/SkeletonUtils.js';
 
 const V3 = THREE.Vector3;
 const $ = (id) => document.getElementById(id);
@@ -58,26 +65,67 @@ function groundAt(x, z) {
 const WATER_Y = 0;
 const inWater = (x, z) => groundAt(x, z) < WATER_Y - 1;
 
-// ---------------------------------------------------------------- renderer
-const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+// ---------------------------------------------------------------- renderer, quality, post-processing
+// Quality: 2 = high (desktop), 1 = medium (tablet), 0 = low. Drops by itself if the frame rate sags. ?q=0|1|2 forces a level.
+const qParam = new URLSearchParams(location.search).get('q');
+const TOUCH = matchMedia('(pointer: coarse)').matches;
+const Q = { level: qParam !== null ? clamp(+qParam, 0, 2) : (TOUCH ? 1 : 2), locked: qParam !== null };
+const pixelRatio = () => Math.min(window.devicePixelRatio || 1, [0.85, 1, 1.5][Q.level]);
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(pixelRatio());
 renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;   // r187's PCF is already soft-filtered (PCFSoft was folded into it)
 $('game').appendChild(renderer.domElement);
 const scene = new THREE.Scene();
-const SKY = new THREE.Color('#23324a');
-scene.background = SKY;
-scene.fog = new THREE.Fog(SKY, 130, 560);
-const camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 1, 1200);
-scene.add(new THREE.HemisphereLight(0x9ab8e8, 0x3a3640, 1.7));
-const moon = new THREE.DirectionalLight(0xc8dcff, 1.5); moon.position.set(-150, 220, 120); scene.add(moon);
-addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
+const HAZE = new THREE.Color('#6e4c40');   // sampled from the sunset sky's horizon
+scene.background = new THREE.Color('#3a3036');
+scene.fog = new THREE.FogExp2(HAZE, 0.0019);
+const camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 1, 1400);
 
+// golden-hour sun, low over the bay, casting soft shadows that follow the Titan
+const SUN_DIR = new V3(-0.9, 0.24, 0.3).normalize();   // west, side-lighting the fight (the kaiju come from the north)
+const sun = new THREE.DirectionalLight(0xffb072, 3.4);
+sun.castShadow = Q.level > 0;
+sun.shadow.mapSize.setScalar(Q.level === 2 ? 2048 : 1024);
+Object.assign(sun.shadow.camera, { left: -130, right: 130, top: 130, bottom: -130, near: 10, far: 900 });
+sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.6;
+scene.add(sun, sun.target);
+const hemi = new THREE.HemisphereLight(0xa8bce0, 0x4a3a32, 1.1); scene.add(hemi);
+scene.environmentIntensity = 1.0;
+
+// post: render -> bloom (glows, reactor, blasts) -> ACES tone map + sRGB
+const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: Q.level === 2 ? 4 : 0 });
+const composer = new EffectComposer(renderer, rt);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.6, 0.4, 1.15);
+bloom.enabled = Q.level > 0;
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+composer.setPixelRatio(pixelRatio()); composer.setSize(innerWidth, innerHeight);
+addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
+function applyQuality() {
+  renderer.setPixelRatio(pixelRatio()); composer.setPixelRatio(pixelRatio()); composer.setSize(innerWidth, innerHeight);
+  bloom.enabled = Q.level > 0; sun.castShadow = Q.level > 0;
+  if (Q.level < 2 && sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; sun.shadow.mapSize.setScalar(1024); }
+}
+const perf = { t: 0, n: 0 };
+function watchPerf(rawDt) {   // step quality down (never up) if the tablet can't hold ~40 fps
+  if (Q.locked || Q.level === 0 || state !== 'play') return;
+  perf.t += rawDt; perf.n++;
+  if (perf.t > 2.5) { if (perf.t / perf.n > 1 / 40) { Q.level--; applyQuality(); } perf.t = 0; perf.n = 0; }
+}
+
+const HDR = (c, k) => new THREE.Color(c).multiplyScalar(k);   // brighter than white, so bloom picks it up
 const matCache = new Map();
 function mat(c, glow) {
   const k = c + (glow ? 'g' : '');
-  if (!matCache.has(k)) matCache.set(k, glow ? new THREE.MeshBasicMaterial({ color: c }) : new THREE.MeshLambertMaterial({ color: c, flatShading: true }));
+  if (!matCache.has(k)) matCache.set(k, glow ? new THREE.MeshBasicMaterial({ color: HDR(c, 2.6) }) : new THREE.MeshStandardMaterial({ color: c, roughness: 0.8, metalness: 0.1, flatShading: true }));
   return matCache.get(k);
 }
+const rbGeo = new RoundedBoxGeometry(1, 1, 1, 2, 0.14);
 const geoBox = new THREE.BoxGeometry(1, 1, 1);
 const sphGeo = new THREE.SphereGeometry(1, 12, 8);
 const coneGeo = new THREE.ConeGeometry(1, 1, 6);
@@ -98,21 +146,48 @@ function loadTex(name, repeat, cb) {
     TEX[name] = t; if (cb) cb(t);
   }, undefined, () => { /* missing texture: keep the flat colors */ });
 }
+// PBR detail made procedurally from an AI texture: a normal map (Sobel on its brightness) and a roughness map
+function deriveMaps(img, strength, roughLo, roughHi, repeat, size = 512) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const g = c.getContext('2d'); g.drawImage(img, 0, 0, size, size);
+  const src = g.getImageData(0, 0, size, size).data, L = new Float32Array(size * size);
+  for (let i = 0; i < size * size; i++) L[i] = (src[i * 4] * 0.3 + src[i * 4 + 1] * 0.59 + src[i * 4 + 2] * 0.11) / 255;
+  const at = (x, y) => L[((y + size) % size) * size + ((x + size) % size)];
+  const n = g.createImageData(size, size), r = g.createImageData(size, size);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const dx = at(x + 1, y - 1) + 2 * at(x + 1, y) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2 * at(x - 1, y) - at(x - 1, y + 1);
+    const dy = at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2 * at(x, y - 1) - at(x + 1, y - 1);
+    let nx = -dx * strength, ny = dy * strength; const l = Math.hypot(nx, ny, 1); nx /= l; ny /= l;
+    const i = (y * size + x) * 4;
+    n.data[i] = (nx * 0.5 + 0.5) * 255; n.data[i + 1] = (ny * 0.5 + 0.5) * 255; n.data[i + 2] = (0.5 / l + 0.5) * 255; n.data[i + 3] = 255;
+    r.data[i] = r.data[i + 1] = r.data[i + 2] = lerp(roughLo, roughHi, L[y * size + x]) * 255; r.data[i + 3] = 255;
+  }
+  const mk = (data) => { const cv = document.createElement('canvas'); cv.width = cv.height = size; cv.getContext('2d').putImageData(data, 0, 0); const t = new THREE.CanvasTexture(cv); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(repeat, repeat); t.anisotropy = 4; return t; };
+  return { normal: mk(n), rough: mk(r) };
+}
 function applyKaijuSkin(m) {
-  if (!TEX.kaiju_skin || !TEX.kaiju_veins || m.userData.skinned) return;
+  if (!TEX.kaiju_skin || !TEX.kaiju_veins || !TEX.kaiju_pbr || m.userData.skinned) return;
   m.userData.skinned = true;
-  m.map = TEX.kaiju_skin; m.color.multiplyScalar(2.0);
-  if (m.emissive && m.userData.veins) { m.emissiveMap = TEX.kaiju_veins; m.emissiveIntensity = 0.75; }
+  m.map = TEX.kaiju_skin; m.color.multiplyScalar(1.9);
+  m.normalMap = TEX.kaiju_pbr.normal; m.normalScale.set(1.3, 1.3); m.roughnessMap = TEX.kaiju_pbr.rough;
+  if (m.userData.veins) { m.emissiveMap = TEX.kaiju_veins; m.emissiveIntensity = 0.9; }
   m.needsUpdate = true;
 }
 const skinReady = () => skinUsers.forEach(applyKaijuSkin);
-loadTex('kaiju_skin', 1.3, skinReady);
+loadTex('kaiju_skin', 1.3, (t) => { TEX.kaiju_pbr = deriveMaps(t.image, 4, 0.45, 0.85, 1.3); skinReady(); });
 loadTex('kaiju_veins', 1.3, skinReady);
-loadTex('sky', 1, (t) => { t.repeat.set(1, 1); t.mapping = THREE.EquirectangularReflectionMapping; scene.background = t; });
+const pmrem = new THREE.PMREMGenerator(renderer);
+loadTex('sky', 1, (t) => {
+  t.repeat.set(1, 1); t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping; t.mapping = THREE.EquirectangularReflectionMapping;
+  scene.background = t; scene.environment = pmrem.fromEquirectangular(t).texture;   // the sunset is what the metal reflects
+});
+// the sky's sun is painted at its centre (+X); turn sky and reflections so it sits where the sun light comes from
+scene.backgroundRotation.y = scene.environmentRotation.y = Math.atan2(SUN_DIR.z, SUN_DIR.x);
 loadTex('titan_armor', 1, (t) => {
-  const body = mat('#8299b2'), trim = mat('#3d4c5e');
-  body.map = t; body.color.set('#ffffff').multiplyScalar(1.7); trim.map = t; trim.color.set('#8d98a6');
-  body.needsUpdate = trim.needsUpdate = true;
+  const pbr = deriveMaps(t.image, 3, 0.28, 0.62, 1);
+  TM.armor.map = t; TM.armor.color.set('#9cb8ff'); TM.armor.metalness = 0.35; TM.armor.roughness = 0.45; TM.armor.normalMap = pbr.normal; TM.armor.roughnessMap = pbr.rough;
+  TM.dark.normalMap = pbr.normal; TM.dark.normalScale.set(0.5, 0.5);
+  TM.armor.needsUpdate = TM.dark.needsUpdate = true;
 });
 
 // ---------------------------------------------------------------- world
@@ -129,7 +204,27 @@ function windowTexture(seed, lit) {
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.magFilter = THREE.NearestFilter;
   return t;
 }
-const BUILD_MATS = [1, 2, 3].map((s) => new THREE.MeshLambertMaterial({ map: windowTexture(s, false), emissive: 0xffffff, emissiveMap: windowTexture(s, true), emissiveIntensity: 0.85 }));
+const BUILD_MATS = [1, 2, 3].map((s) => new THREE.MeshStandardMaterial({ map: windowTexture(s, false), emissive: 0xffffff, emissiveMap: windowTexture(s, true), emissiveIntensity: 1.1, roughness: 0.35, metalness: 0.55 }));
+// wind-ruffled water: a tiling normal map from layered noise, scrolled every frame
+function waterNormals(size = 256) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const g = c.getContext('2d'), img = g.createImageData(size, size), H = new Float32Array(size * size);
+  const per = (x, z, p) => {   // value noise whose lattice wraps every p cells, so the map tiles seamlessly
+    const xi = Math.floor(x), zi = Math.floor(z), xf = x - xi, zf = z - zi, u = xf * xf * (3 - 2 * xf), v = zf * zf * (3 - 2 * zf);
+    const h = (a, b) => hash(((a % p) + p) % p + 50, ((b % p) + p) % p + 50);
+    const a = h(xi, zi), b = h(xi + 1, zi), c = h(xi, zi + 1), d = h(xi + 1, zi + 1);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  };
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) { const u = x / size, v = y / size; H[y * size + x] = per(u * 8, v * 8, 8) * 0.6 + per(u * 16, v * 16, 16) * 0.3 + per(u * 32, v * 32, 32) * 0.1; }
+  const at = (x, y) => H[((y + size) % size) * size + ((x + size) % size)];
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    let nx = (at(x - 1, y) - at(x + 1, y)) * 6, ny = (at(x, y + 1) - at(x, y - 1)) * 6; const l = Math.hypot(nx, ny, 1);
+    const i = (y * size + x) * 4; img.data[i] = (nx / l * 0.5 + 0.5) * 255; img.data[i + 1] = (ny / l * 0.5 + 0.5) * 255; img.data[i + 2] = (0.5 / l + 0.5) * 255; img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(36, 36); return t;
+}
+let waterMat = null, riftMat = null;
 
 function buildWorld() {
   const geo = new THREE.PlaneGeometry(WORLD, WORLD, SEG, SEG); geo.rotateX(-Math.PI / 2);
@@ -137,7 +232,7 @@ function buildWorld() {
   for (let i = 0; i < pos.count; i++) pos.setY(i, HGRID[i]);
   geo.computeVertexNormals();
   const nrm = geo.attributes.normal, cols = new Float32Array(pos.count * 3), c = new THREE.Color();
-  const C = { sand: new THREE.Color('#8f8468'), grass: new THREE.Color('#3f5236'), rock: new THREE.Color('#5d5a58'), city: new THREE.Color('#3b3f45'), seabed: new THREE.Color('#2d3b3a'), snow: new THREE.Color('#c9d2da') };
+  const C = { sand: new THREE.Color('#8f8468'), grass: new THREE.Color('#3f5236'), rock: new THREE.Color('#4a4240'), city: new THREE.Color('#3b3f45'), seabed: new THREE.Color('#2d3b3a'), snow: new THREE.Color('#7d7470') };
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), z = pos.getZ(i), h = pos.getY(i), slope = 1 - nrm.getY(i);
     c.copy(C.grass).lerp(C.rock, smooth(Math.max((h - 22) / 12, (slope - 0.25) / 0.2)));
@@ -148,9 +243,12 @@ function buildWorld() {
     cols[i * 3] = c.r; cols[i * 3 + 1] = c.g; cols[i * 3 + 2] = c.b;
   }
   geo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
-  scene.add(new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true })));
-  const water = new THREE.Mesh(new THREE.PlaneGeometry(WORLD * 2, WORLD * 2), new THREE.MeshLambertMaterial({ color: '#1f4660', transparent: true, opacity: 0.82 }));
-  water.rotation.x = -Math.PI / 2; water.position.y = WATER_Y; scene.add(water);
+  const ground = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0 }));
+  ground.receiveShadow = true; scene.add(ground);
+  // physical material so the sun's glint can be turned down (bloom turned it into a white-out) while the sky still reflects
+  waterMat = new THREE.MeshPhysicalMaterial({ color: '#173246', roughness: 0.2, metalness: 0.0, specularIntensity: 0.3, transparent: true, opacity: 0.9, normalMap: waterNormals(), normalScale: new THREE.Vector2(0.35, 0.35) });
+  const water = new THREE.Mesh(new THREE.PlaneGeometry(WORLD * 2, WORLD * 2), waterMat);
+  water.rotation.x = -Math.PI / 2; water.position.y = WATER_Y; water.receiveShadow = true; scene.add(water);
 
   // city blocks
   for (let x = CITY.minX + 22; x < CITY.maxX - 10; x += 38) for (let z = CITY.minZ + 22; z < CITY.maxZ - 8; z += 38) {
@@ -158,7 +256,8 @@ function buildWorld() {
     const w = 12 + srand() * 10, d = 12 + srand() * 10, h = 14 + Math.pow(srand(), 1.6) * 44;
     const g = groundAt(x, z);
     const m = box(w, h, d, BUILD_MATS[Math.floor(srand() * 3)], x, g + h / 2, z, scene);
-    box(w * 0.5, 3, d * 0.5, '#2a3038', x, g + h + 1.5, z, scene);
+    m.castShadow = m.receiveShadow = true;
+    box(w * 0.5, 3, d * 0.5, '#2a3038', x, g + h + 1.5, z, scene).castShadow = true;
     if (h > 40) { const bl = new THREE.Mesh(sphGeo, mat('#ff3030', true)); bl.scale.setScalar(0.6); bl.position.set(x, g + h + 4, z); scene.add(bl); }
     colliders.push({ type: 'b', minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2, top: g + h });
     buildings.push({ x, z, w, d, m });
@@ -175,7 +274,8 @@ function buildWorld() {
     colliders.push({ type: 'c', x: cx, z: cz, r: 2.5 });
   }
   // the Rift: glowing ring under the bay
-  const rift = new THREE.Mesh(new THREE.TorusGeometry(26, 3, 8, 40), new THREE.MeshBasicMaterial({ color: '#5ff0ff', transparent: true, opacity: 0.7 }));
+  riftMat = new THREE.MeshBasicMaterial({ color: HDR('#5ff0ff', 3), transparent: true, opacity: 0.8 });
+  const rift = new THREE.Mesh(new THREE.TorusGeometry(26, 3, 8, 40), riftMat);
   rift.rotation.x = -Math.PI / 2; rift.position.set(RIFT.x, -0.9, RIFT.z); scene.add(rift);
   const riftCore = new THREE.Mesh(new THREE.CircleGeometry(24, 32), new THREE.MeshBasicMaterial({ color: '#1a8cff', transparent: true, opacity: 0.35 }));
   riftCore.rotation.x = -Math.PI / 2; riftCore.position.set(RIFT.x, -0.7, RIFT.z); scene.add(riftCore);
@@ -190,14 +290,15 @@ function buildWorld() {
   rocks.forEach(([x, h, z, s], i) => {
     dummy.position.set(x, h + s * 0.2, z); dummy.rotation.set(srand() * 3, srand() * 3, srand() * 3); dummy.scale.set(s, s * 0.7, s); dummy.updateMatrix(); rockMesh.setMatrixAt(i, dummy.matrix);
   });
+  rockMesh.castShadow = rockMesh.receiveShadow = true;
   scene.add(rockMesh);
 }
 buildWorld();
 
 // rain
-const RAIN_N = 1400, rainPos = new Float32Array(RAIN_N * 6);
+const RAIN_N = 1000, rainPos = new Float32Array(RAIN_N * 6);
 const rainGeo = new THREE.BufferGeometry(); rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3));
-const rain = new THREE.LineSegments(rainGeo, new THREE.LineBasicMaterial({ color: '#9fb8d8', transparent: true, opacity: 0.45 }));
+const rain = new THREE.LineSegments(rainGeo, new THREE.LineBasicMaterial({ color: '#d8c4b0', transparent: true, opacity: 0.28 }));
 rain.frustumCulled = false; scene.add(rain);
 const rainDrops = [];
 for (let i = 0; i < RAIN_N; i++) rainDrops.push([rnd(-110, 110), rnd(0, 120), rnd(-110, 110)]);
@@ -211,51 +312,128 @@ function updateRain(dt) {
   rainGeo.attributes.position.needsUpdate = true;
 }
 
+// floating dust and sea spray motes catching the sunset, kept in a box around the camera
+const DUST_N = 500, dustPos = new Float32Array(DUST_N * 3), dustSeed = [];
+for (let i = 0; i < DUST_N; i++) dustSeed.push([rnd(-90, 90), rnd(-10, 70), rnd(-90, 90), rnd(0, 6.28)]);
+const dustGeo = new THREE.BufferGeometry(); dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+const moteTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 32; const g = c.getContext('2d');
+  const gr = g.createRadialGradient(16, 16, 0, 16, 16, 16); gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.4, 'rgba(255,255,255,.35)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 32, 32); return new THREE.CanvasTexture(c);
+})();
+const dust = new THREE.Points(dustGeo, new THREE.PointsMaterial({ color: HDR('#ffcf96', 1.4), map: moteTex, size: 0.45, transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false }));
+dust.frustumCulled = false; scene.add(dust);
+function updateDust(dt) {
+  const c = camera.position, wrap = (v, r) => ((v + r) % (2 * r) + 2 * r) % (2 * r) - r;
+  for (let i = 0; i < DUST_N; i++) {
+    const d = dustSeed[i]; d[0] += Math.sin(clock * 0.3 + d[3]) * 2 * dt + 1.5 * dt; d[1] += Math.cos(clock * 0.4 + d[3]) * 0.8 * dt; d[2] += 0.8 * dt;
+    dustPos[i * 3] = c.x + wrap(d[0], 90); dustPos[i * 3 + 1] = c.y - 30 + ((d[1] % 80) + 80) % 80; dustPos[i * 3 + 2] = c.z + wrap(d[2], 90);
+  }
+  dustGeo.attributes.position.needsUpdate = true;
+}
+
 // ---------------------------------------------------------------- the Titan
+// Gipsy-style Jaeger (our own design): navy armor with orange stripes, a spinning orange chest reactor,
+// gold V visor, big swept shoulder fins, a dark armored frame and twin back thrusters.
+const TM = {
+  armor: new THREE.MeshStandardMaterial({ color: '#34528c', roughness: 0.4, metalness: 0.6 }),
+  dark: new THREE.MeshStandardMaterial({ color: '#2c3138', roughness: 0.45, metalness: 0.85 }),
+  accent: new THREE.MeshStandardMaterial({ color: '#d9531c', emissive: '#ff5a14', emissiveIntensity: 0.45, roughness: 0.4, metalness: 0.3 }),
+  reactor: new THREE.MeshBasicMaterial({ color: HDR('#ff6a12', 4) }),
+  core: new THREE.MeshBasicMaterial({ color: HDR('#ffd08a', 7) }),
+  visor: new THREE.MeshBasicMaterial({ color: HDR('#ffc23a', 3) }),
+  thrust: new THREE.MeshBasicMaterial({ color: HDR('#8fdcff', 1.5) }),
+  blade: new THREE.MeshBasicMaterial({ color: HDR('#9fe8ff', 2.4) }),
+};
 function buildTitan() {
   const root = new THREE.Group(), inner = new THREE.Group(); inner.scale.setScalar(2.6); root.add(inner);
-  const body = '#8299b2', trim = '#3d4c5e', dark = '#262e38', glow = '#7fe8ff';
+  const A = TM.armor, K = TM.dark;
+  const rb = (w, h, d, m, x, y, z, p, rx = 0, ry = 0, rz = 0) => { const s = new THREE.Mesh(rbGeo, m); s.scale.set(w, h, d); s.position.set(x, y, z); s.rotation.set(rx, ry, rz); p.add(s); return s; };
+  const stripe = (w, h, x, y, z, p, rz = 0) => rb(w, h, 0.06, TM.accent, x, y, z, p, 0, 0, rz);
+  // hips and armored skirt
   const hips = new THREE.Group(); hips.position.y = 4.85; inner.add(hips);
-  box(2.6, 1, 1.6, trim, 0, 0, 0, hips);
+  rb(2.3, 0.9, 1.5, K, 0, 0, 0, hips);
+  rb(1.0, 1.3, 0.45, A, 0, -0.35, 0.78, hips, 0.15);
+  for (const side of [-1, 1]) rb(0.45, 1.4, 1.5, A, side * 1.5, -0.35, 0, hips, 0, 0, side * 0.18);
+  // legs
   const legs = [];
   for (const side of [-1, 1]) {
-    const upper = new THREE.Group(); upper.position.set(side * 1.3, 0, 0); hips.add(upper);
-    box(1.2, 2.4, 1.3, body, 0, -1.2, 0, upper);
+    const upper = new THREE.Group(); upper.position.set(side * 1.15, 0, 0); hips.add(upper);
+    rb(1.3, 2.4, 1.4, A, 0, -1.2, 0, upper);
+    stripe(0.12, 1.5, side * 0.32, -1.25, 0.72, upper);
     const knee = new THREE.Group(); knee.position.set(0, -2.4, 0); upper.add(knee);
-    box(1.15, 2.2, 1.25, body, 0, -1.1, -0.1, knee); box(1.2, 0.7, 0.5, trim, 0, -0.2, 0.6, knee);
+    rb(0.95, 0.95, 0.6, K, 0, 0, 0.55, knee);
+    rb(1.25, 2.3, 1.45, A, 0, -1.15, -0.05, knee);
+    rb(0.9, 1.3, 0.6, K, 0, -0.9, -0.82, knee);
+    stripe(0.1, 1.3, 0, -1.2, 0.69, knee);
     const ankle = new THREE.Group(); ankle.position.set(0, -2.2, -0.1); knee.add(ankle);
-    box(1.6, 0.5, 2.5, dark, 0, 0, 0.35, ankle);
+    rb(1.55, 0.55, 2.6, A, 0, 0, 0.35, ankle);
+    rb(1.3, 0.35, 0.7, K, 0, -0.05, 1.55, ankle);
     legs.push({ upper, knee, ankle, side });
   }
+  // torso: dark armored abs under a broad V chest
   const torso = new THREE.Group(); torso.position.y = 5.3; inner.add(torso);
-  box(2.2, 1.2, 1.6, trim, 0, 0.6, 0, torso);
-  box(4.4, 2.6, 2.6, body, 0, 2.4, 0, torso);
-  box(3.4, 0.5, 2.8, trim, 0, 1.2, 0, torso);
-  const core = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.65, 0.25, 16), mat(glow, true));
-  core.rotation.x = Math.PI / 2; core.position.set(0, 2.5, 1.32); torso.add(core);
-  const head = new THREE.Group(); head.position.set(0, 4.1, 0.15); torso.add(head);
-  box(1.3, 1.0, 1.3, body, 0, 0, 0, head); box(1.0, 0.25, 0.1, glow, 0, 0.1, 0.68, head).material = mat(glow, true);
-  box(0.4, 0.5, 1.4, trim, 0, 0.6, -0.1, head);
+  rb(1.9, 1.3, 1.3, K, 0, 0.6, 0, torso);
+  for (let i = 0; i < 3; i++) rb(1.1, 0.3, 0.3, K, 0, 0.25 + i * 0.38, 0.62, torso);
+  rb(3.4, 1.0, 2.0, A, 0, 1.55, 0.05, torso);
+  rb(4.6, 2.3, 2.4, A, 0, 2.75, 0, torso);
+  for (const side of [-1, 1]) {
+    rb(2.0, 1.7, 0.55, A, side * 1.15, 2.75, 1.15, torso, 0, side * -0.28, 0);
+    stripe(0.12, 1.6, side * 2.05, 2.75, 1.22, torso);
+  }
+  // the chest reactor: a glowing orange turbine that spins faster when he fights
+  const reactor = new THREE.Group(); reactor.position.set(0, 2.65, 1.45); torso.add(reactor);
+  reactor.add(new THREE.Mesh(new THREE.TorusGeometry(0.78, 0.17, 10, 28), K));
+  reactor.add(new THREE.Mesh(new THREE.CircleGeometry(0.72, 28), TM.reactor));
+  const turbine = new THREE.Group(); turbine.position.z = 0.06; reactor.add(turbine);
+  for (let i = 0; i < 8; i++) {
+    const b = new THREE.Mesh(geoBox, K); b.scale.set(0.1, 0.6, 0.05);
+    b.position.set(Math.sin(i * 0.785) * 0.36, Math.cos(i * 0.785) * 0.36, 0); b.rotation.z = -i * 0.785 - 0.5; turbine.add(b);
+  }
+  const coreDot = new THREE.Mesh(new THREE.CircleGeometry(0.2, 16), TM.core); coreDot.position.z = 0.1; reactor.add(coreDot);
+  const reactorLight = new THREE.PointLight(0xff7a2a, 260, 70, 2); reactorLight.position.set(0, 0, 1.2); reactor.add(reactorLight);
+  // collar and head with a gold V visor and crest
+  rb(2.3, 0.6, 1.8, K, 0, 4.0, -0.1, torso);
+  const head = new THREE.Group(); head.position.set(0, 4.45, 0.15); torso.add(head);
+  rb(1.15, 1.05, 1.25, A, 0, 0.05, 0, head);
+  rb(0.22, 0.75, 1.5, A, 0, 0.7, -0.05, head, -0.15);
+  stripe(0.08, 0.45, 0, 0.72, 0.72, head);
+  rb(0.6, 0.35, 0.25, K, 0, -0.3, 0.6, head);
+  for (const side of [-1, 1]) rb(0.5, 0.2, 0.12, TM.visor, side * 0.24, 0.15, 0.64, head, 0, 0, side * 0.3);
+  // twin back thrusters (exhaust particles come out of the tips)
+  const thrusters = [];
+  for (const side of [-1, 1]) {
+    const t = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.55, 1.0, 14), K); t.rotation.x = Math.PI / 2; t.position.set(side * 0.95, 2.6, -1.45); torso.add(t);
+    const n = new THREE.Mesh(new THREE.CircleGeometry(0.36, 14), TM.thrust); n.position.set(side * 0.95, 2.6, -1.96); n.rotation.y = Math.PI; torso.add(n);
+    const tip = new THREE.Object3D(); tip.position.set(side * 0.95, 2.6, -2.3); torso.add(tip); thrusters.push(tip);
+  }
+  // arms: big pauldrons with swept fins, armored forearms, heavy fists
   const arms = [];
   for (const side of [-1, 1]) {
-    box(1.9, 1.3, 2.1, trim, side * 2.95, 3.6, 0, torso);
+    rb(2.0, 1.4, 2.4, A, side * 3.0, 3.75, 0, torso, 0, 0, side * -0.12);
+    rb(0.35, 2.1, 1.6, A, side * 3.45, 4.95, -0.25, torso, 0, 0, side * -0.42);
+    rb(0.3, 1.4, 1.2, A, side * 3.9, 4.6, -0.35, torso, 0, 0, side * -0.62);
+    stripe(0.12, 1.0, side * 3.0, 3.75, 1.22, torso, side * 0.5);
     const shoulder = new THREE.Group(); shoulder.position.set(side * 2.95, 3.1, 0); torso.add(shoulder);
-    box(1.0, 2.2, 1.0, body, 0, -1.1, 0, shoulder);
+    rb(0.95, 2.2, 0.95, K, 0, -1.1, 0, shoulder);
     const elbow = new THREE.Group(); elbow.position.set(0, -2.2, 0); shoulder.add(elbow);
-    box(1.15, 2.0, 1.25, body, 0, -1.0, 0, elbow);
-    box(1.3, 1.0, 1.3, dark, 0, -2.4, 0, elbow);
+    rb(1.4, 2.2, 1.5, A, 0, -1.0, 0, elbow);
+    stripe(0.12, 1.4, 0, -1.0, 0.77, elbow);
+    rb(1.25, 1.05, 1.25, K, 0, -2.5, 0, elbow);
+    rb(1.3, 0.35, 0.5, A, 0, -2.25, 0.5, elbow);
     arms.push({ shoulder, elbow, side });
   }
-  // right arm (side -1) gets the sword, left arm (side +1) the ion blaster
-  const sword = new THREE.Group(); sword.position.set(0, -1.6, 0.75); arms[0].elbow.add(sword);
-  box(0.18, 7.5, 0.55, '#d8f6ff', 0, -3.6, 0, sword).material = mat('#bff2ff', true);
-  box(0.3, 0.5, 0.9, trim, 0, 0.2, 0, sword);
+  // right arm (side -1) gets the energy sword, left arm (side +1) the ion blaster
+  const sword = new THREE.Group(); sword.position.set(0, -1.6, 0.8); arms[0].elbow.add(sword);
+  const blade = new THREE.Mesh(geoBox, TM.blade); blade.scale.set(0.18, 7.5, 0.55); blade.position.y = -3.6; sword.add(blade);
+  rb(0.32, 0.55, 0.95, K, 0, 0.2, 0, sword);
   sword.scale.y = 0.01; sword.visible = false;
-  box(0.7, 0.7, 1.6, '#3b4656', 0, -1.4, 0.75, arms[1].elbow);
-  const orb = new THREE.Mesh(sphGeo, new THREE.MeshBasicMaterial({ color: '#b48cff', transparent: true, opacity: 0.85 }));
+  rb(0.75, 0.75, 1.7, K, 0, -1.4, 0.8, arms[1].elbow);
+  const orb = new THREE.Mesh(sphGeo, new THREE.MeshBasicMaterial({ color: HDR('#b48cff', 3), transparent: true, opacity: 0.9 }));
   orb.position.set(0, -3.1, 0); orb.scale.setScalar(0.01); arms[1].elbow.add(orb);
   const blastTip = new THREE.Object3D(); blastTip.position.set(0, -3.2, 0); arms[1].elbow.add(blastTip);
-  return { root, inner, hips, torso, legs, arms, sword, orb, blastTip, head };
+  root.traverse((o) => { if (o.isMesh && o.material.isMeshStandardMaterial) o.castShadow = o.receiveShadow = true; });
+  return { root, inner, hips, torso, legs, arms, sword, orb, blastTip, head, turbine, thrusters, reactorLight, hipY: 4.85 };
 }
 function legAnim(m, phase, amt, hipY) {
   for (const L of m.legs) {
@@ -264,7 +442,7 @@ function legAnim(m, phase, amt, hipY) {
     L.knee.rotation.x = Math.max(0, Math.cos(p)) * 0.8 * amt;
     L.ankle.rotation.x = -(L.upper.rotation.x + L.knee.rotation.x) * 0.7;
   }
-  m.hips.position.y = hipY + Math.abs(Math.cos(phase)) * 0.2 * amt;
+  m.hips.position.y = hipY + Math.abs(Math.cos(phase)) * (m.bob ?? 0.2) * amt;
 }
 
 // ---------------------------------------------------------------- kaiju
@@ -275,12 +453,12 @@ const KTYPES = {
   spitter: { name: 'VENOMOUTH', s: 2.8, hp: 180, speed: 13, reach: 20, dmg: 12, wind: 0.7, spit: true, keep: 70, body: '#776a92', plate: '#3e3552', glow: '#c06aff', head: 'sac' },
   boss: { name: 'LEVIATHAN', s: 4.8, hp: 900, speed: 11, reach: 36, dmg: 24, wind: 0.9, spit: true, tail: true, body: '#6e584c', plate: '#3a2c25', glow: '#ff8a3a', head: 'horns' },
 };
-const KAIJU_HIP = 4.3;
+const KAIJU_HIP = 4.3, GLOW_K = 2.8;
 function buildKaiju(o) {
   const root = new THREE.Group(), inner = new THREE.Group(); inner.scale.setScalar(o.s); root.add(inner);
-  const glowMat = new THREE.MeshBasicMaterial({ color: o.glow });
-  const skinMat = new THREE.MeshLambertMaterial({ color: o.body, emissive: o.glow, emissiveIntensity: 0, flatShading: true });
-  const plateMat = new THREE.MeshLambertMaterial({ color: o.plate, flatShading: true });
+  const glowMat = new THREE.MeshBasicMaterial({ color: HDR(o.glow, GLOW_K) });
+  const skinMat = new THREE.MeshStandardMaterial({ color: o.body, emissive: o.glow, emissiveIntensity: 0, roughness: 0.62, metalness: 0.05 });
+  const plateMat = new THREE.MeshStandardMaterial({ color: o.plate, roughness: 0.4, metalness: 0.25 });
   skinMat.userData.veins = true;
   skinUsers.push(skinMat, plateMat); applyKaijuSkin(skinMat); applyKaijuSkin(plateMat);
   const sph = (sx, sy, sz, x, y, z, p, m = skinMat) => { const s = new THREE.Mesh(sphGeo, m); s.scale.set(sx, sy, sz); s.position.set(x, y, z); p.add(s); return s; };
@@ -350,10 +528,143 @@ function buildKaiju(o) {
     cone(0.25, 0.9 - i * 0.09, 0, 0.8 - i * 0.08, -0.9, -0.4, 0, seg);
     tail.push(seg); parent = seg;
   }
+  root.traverse((q) => { if (q.isMesh && q.material.isMeshStandardMaterial) q.castShadow = true; });
   return { root, inner, hips, torso, head, jaw, arms, legs, tail, glowMat, skinMat, baseGlow: new THREE.Color(o.glow) };
 }
 const RED = new THREE.Color('#ff2020');
-function setKaijuGlow(m, color) { m.glowMat.color.copy(color); m.skinMat.emissive.copy(color); }
+function setKaijuGlow(m, color) {
+  m.glowMat.color.copy(color).multiplyScalar(GLOW_K); m.skinMat.emissive.copy(color);
+  if (m.glb) { const off = Math.abs(color.r - m.baseGlow.r) + Math.abs(color.g - m.baseGlow.g) + Math.abs(color.b - m.baseGlow.b); m.skinMat.emissiveIntensity = 0.04 + 0.9 * Math.min(1, off); }
+}
+
+// ---------------------------------------------------------------- real 3D models (Meshy, CC0), swapped in once they load
+// The Titan: "Green Heavy Mech" is one static mesh, so it gets cut into limbs here and hung on the same joints the
+// procedural Titan uses; every punch, block and walk pose keeps working. Model units: 2 tall, feet at y = -1, facing +Z.
+// The kaiju: "Demon" comes rigged with its own animations, cloned per kaiju and driven by state.
+const gltfLoader = new GLTFLoader();
+const MECH = {
+  height: 27,   // world units, same as the procedural Titan
+  hips: [0, 0.04, 0], torso: [0, 0.14, 0], head: [0, 0.7, 0.05],
+  hip: [0.22, 0.02, 0], knee: [0.27, -0.42, 0.02], ankle: [0.27, -0.82, 0],
+  shoulder: [0.45, 0.47, 0], elbow: [0.51, 0.24, 0.02], fist: [0.51, -0.13, 0.06],
+};
+function mechPart(x, y) {
+  const ax = Math.abs(x), s = x < 0 ? 0 : 1;   // s 0 = side -1 (x < 0), s 1 = side +1
+  if (y < -0.03 && ax > 0.05) return (y < MECH.ankle[1] ? 'foot' : y < MECH.knee[1] ? 'shin' : 'thigh') + s;
+  if (ax > 0.4 && y < 0.4) return (y < MECH.elbow[1] ? 'fore' : 'upper') + s;
+  return y < 0.14 ? 'hips' : 'torso';
+}
+function buildMechTitan(gltf) {
+  let src = null; gltf.scene.updateMatrixWorld(true); gltf.scene.traverse((q) => { if (q.isMesh && !src) src = q; });
+  const geo = src.geometry.clone().applyMatrix4(src.matrixWorld);
+  geo.computeBoundingBox(); const bb = geo.boundingBox, k = 2 / (bb.max.y - bb.min.y);
+  geo.translate(-(bb.max.x + bb.min.x) / 2, -(bb.max.y + bb.min.y) / 2, -(bb.max.z + bb.min.z) / 2); geo.scale(k, k, k);
+  const material = src.material; material.envMapIntensity = 0.8; material.metalness = 0.45;   // full metal mirrored the sunset and turned the green armor bronze
+  // split the triangles into limb pieces by where each triangle sits
+  const pos = geo.attributes.position, idx = geo.index.array, buckets = {};
+  for (let t = 0; t < idx.length; t += 3) {
+    const a = idx[t], b = idx[t + 1], c = idx[t + 2];
+    const name = mechPart((pos.getX(a) + pos.getX(b) + pos.getX(c)) / 3, (pos.getY(a) + pos.getY(b) + pos.getY(c)) / 3);
+    (buckets[name] ||= []).push(a, b, c);
+  }
+  const V = (a, side = 1) => new V3(a[0] * side, a[1], a[2]);
+  const root = new THREE.Group(), inner = new THREE.Group(); root.add(inner);
+  inner.scale.setScalar(MECH.height / 2); inner.position.y = MECH.height / 2;
+  const addPart = (name, group, absPivot) => {
+    if (!buckets[name]) return;
+    const g = new THREE.BufferGeometry();
+    for (const key in geo.attributes) g.setAttribute(key, geo.attributes[key]);
+    g.setIndex(buckets[name]); g.computeBoundingSphere();
+    const mesh = new THREE.Mesh(g, material); mesh.position.copy(absPivot).negate(); mesh.castShadow = mesh.receiveShadow = true;
+    group.add(mesh);
+  };
+  const at = (group, parent, abs, parentAbs) => { group.position.copy(abs).sub(parentAbs); parent.add(group); return group; };
+  const O = new V3();
+  const hips = at(new THREE.Group(), inner, V(MECH.hips), O); addPart('hips', hips, V(MECH.hips));
+  const torso = at(new THREE.Group(), inner, V(MECH.torso), O); addPart('torso', torso, V(MECH.torso));
+  const head = at(new THREE.Group(), torso, V(MECH.head), V(MECH.torso));
+  const legs = [], arms = [];
+  [-1, 1].forEach((side, s) => {
+    const hp = V(MECH.hip, side), kn = V(MECH.knee, side), an = V(MECH.ankle, side);
+    const upper = at(new THREE.Group(), hips, hp, V(MECH.hips)); addPart('thigh' + s, upper, hp);
+    const knee = at(new THREE.Group(), upper, kn, hp); addPart('shin' + s, knee, kn);
+    const ankle = at(new THREE.Group(), knee, an, kn); addPart('foot' + s, ankle, an);
+    legs.push({ upper, knee, ankle, side });
+    const sh = V(MECH.shoulder, side), el = V(MECH.elbow, side);
+    const shoulder = at(new THREE.Group(), torso, sh, V(MECH.torso)); addPart('upper' + s, shoulder, sh);
+    const elbow = at(new THREE.Group(), shoulder, el, sh); addPart('fore' + s, elbow, el);
+    arms.push({ shoulder, elbow, side });
+  });
+  const fist = new V3(0, MECH.fist[1] - MECH.elbow[1], MECH.fist[2] - MECH.elbow[2]);
+  // energy sword in the right fist (side -1), ion blaster orb in the left
+  const sword = new THREE.Group(); sword.position.copy(fist); arms[0].elbow.add(sword);
+  const blade = new THREE.Mesh(geoBox, TM.blade); blade.scale.set(0.03, 1.4, 0.09); blade.position.y = -0.72; sword.add(blade);
+  const hilt = new THREE.Mesh(rbGeo, TM.dark); hilt.scale.set(0.06, 0.1, 0.16); sword.add(hilt);
+  sword.scale.y = 0.01; sword.visible = false;
+  const orb = new THREE.Group(); orb.position.copy(fist).add(new V3(0, -0.06, 0.06)); orb.scale.setScalar(0.01); arms[1].elbow.add(orb);
+  const ball = new THREE.Mesh(sphGeo, new THREE.MeshBasicMaterial({ color: HDR('#b48cff', 3), transparent: true, opacity: 0.9 })); ball.scale.setScalar(0.19); orb.add(ball);
+  const blastTip = new THREE.Object3D(); blastTip.position.copy(fist).add(new V3(0, -0.08, 0.1)); arms[1].elbow.add(blastTip);
+  // back thrusters: exhaust comes out of these points
+  const thrusters = [-1, 1].map((side) => { const t = new THREE.Object3D(); t.position.set(side * 0.16, 0.32, -0.5); torso.add(t); return t; });
+  const reactorLight = new THREE.PointLight(0x5fd0ff, 220, 70, 2); reactorLight.position.set(0, 0.25, 0.55); torso.add(reactorLight);
+  const turbine = new THREE.Group(); torso.add(turbine);   // the mech has no spinning reactor; kept so the animation code has a target
+  return { root, inner, hips, torso, legs, arms, sword, orb, blastTip, head, turbine, thrusters, reactorLight, hipY: MECH.hips[1], bob: 0.03, glb: true };
+}
+gltfLoader.load('models/mech.glb', (g) => {
+  const m = buildMechTitan(g);
+  m.root.position.copy(P.m.root.position); m.root.rotation.copy(P.m.root.rotation);
+  scene.remove(P.m.root); scene.add(m.root); P.m = m;
+}, undefined, () => { /* model missing: keep the procedural Titan */ });
+
+// kaiju: one rigged demon, cloned per monster, tinted per type, with glowing eyes added on the head bone
+let DEMON = null;
+const KANIM = { idle: 'Idle_10', walk: 'Walking', run: 'RunFast', swipe: 'Right_Hand_Sword_Slash', tail: 'Charged_Slash', spit: 'Grip_and_Throw_Down', charge: 'Running', roar: 'Alert', dead: 'Dead', stun: 'Idle_11' };
+gltfLoader.load('models/demon.glb', (g) => {
+  // keep the clips in place: pin the hips' sideways and forward motion to the first frame so the game moves the body
+  for (const clip of g.animations) for (const tr of clip.tracks) {
+    if (!/Hips\.position$/.test(tr.name)) continue;
+    const v = tr.values; for (let i = 3; i < v.length; i += 3) { v[i] = v[0]; v[i + 2] = v[2]; }
+  }
+  DEMON = g;
+}, undefined, () => { /* model missing: keep the procedural kaiju */ });
+function buildKaijuGLB(o) {
+  const scn = SkeletonUtils.clone(DEMON.scene), root = new THREE.Group(), inner = new THREE.Group(); root.add(inner); inner.add(scn);
+  const k = 9.5 * o.s / 1.7; scn.scale.setScalar(k);   // the demon is 1.7 tall; the procedural kaiju stood about 9.5 * size
+  let skinMat = null;
+  scn.traverse((q) => {
+    if (!q.isMesh) return;
+    q.castShadow = true; q.frustumCulled = false;
+    q.material = q.material.clone(); skinMat = q.material;
+  });
+  skinMat.color.set(o.body).lerp(new THREE.Color('#ffffff'), 0.55).multiplyScalar(1.25);
+  skinMat.emissive = new THREE.Color(o.glow); skinMat.emissiveMap = null; skinMat.emissiveIntensity = 0.04;   // whole body flashes red before a hit
+  const glowMat = new THREE.MeshBasicMaterial({ color: HDR(o.glow, GLOW_K) });
+  scn.updateMatrixWorld(true);
+  const headBone = scn.getObjectByName('Head') || scn;
+  const hw = headBone.getWorldPosition(new V3()), hs = headBone.getWorldScale(new V3()).x;
+  for (const side of [-1, 1]) {
+    const eye = new THREE.Mesh(sphGeo, glowMat);
+    eye.position.copy(headBone.worldToLocal(hw.clone().add(new V3(side * 0.032 * k, 0.03 * k, 0.075 * k))));
+    eye.scale.setScalar(0.016 * k / hs); headBone.add(eye);
+  }
+  const jaw = new THREE.Object3D(); jaw.position.copy(headBone.worldToLocal(hw.clone().add(new V3(0, -0.02 * k, 0.09 * k)))); headBone.add(jaw);
+  const mixer = new THREE.AnimationMixer(scn), actions = {};
+  for (const [key, name] of Object.entries(KANIM)) { const clip = THREE.AnimationClip.findByName(DEMON.animations, name); if (clip) actions[key] = mixer.clipAction(clip); }
+  // stand-ins so the procedural-kaiju pose code still has something to move
+  const G = () => new THREE.Group();
+  const legs = [-1, 1].map((side) => ({ upper: G(), knee: G(), ankle: G(), side })), arms = [-1, 1].map((side) => ({ shoulder: G(), forearm: G(), side }));
+  return { root, inner, hips: G(), torso: G(), head: G(), jaw, arms, legs, tail: [], glowMat, skinMat, baseGlow: new THREE.Color(o.glow), mixer, actions, cur: null, glb: true };
+}
+// cross-fade to an animation; once = play one time and hold the last frame
+function kAnim(m, key, timeScale = 1, once = false) {
+  const a = m.actions[key]; if (!a) return;
+  a.timeScale = timeScale;
+  if (m.cur === key) return;
+  const prev = m.cur && m.actions[m.cur];
+  a.reset(); a.setLoop(once ? THREE.LoopOnce : THREE.LoopRepeat, Infinity); a.clampWhenFinished = once;
+  a.fadeIn(0.2).play(); if (prev) prev.fadeOut(0.2);
+  m.cur = key;
+}
 
 // ---------------------------------------------------------------- state
 const P = {
@@ -376,8 +687,24 @@ const Snd = {
     this.ctx = new C();
     const len = this.ctx.sampleRate, b = this.ctx.createBuffer(1, len, len), d = b.getChannelData(0);
     for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
-    this.noise = b; this.master = this.ctx.createGain(); this.master.gain.value = 0.6; this.master.connect(this.ctx.destination);
+    this.noise = b; this.master = this.ctx.createGain(); this.master.gain.value = this.muted ? 0 : 0.6; this.master.connect(this.ctx.destination);
+    // reactor hum: two detuned saws through a low-pass, swelling with speed and when the blaster charges
+    const c = this.ctx; this.humF = c.createBiquadFilter(); this.humF.type = 'lowpass'; this.humF.frequency.value = 180; this.humF.Q.value = 4;
+    this.humG = c.createGain(); this.humG.gain.value = 0;
+    this.humO = [48, 48.6, 96.3].map((f, i) => { const o = c.createOscillator(); o.type = i === 2 ? 'sine' : 'sawtooth'; o.frequency.value = f; o.connect(this.humF); o.start(); return o; });
+    this.humF.connect(this.humG); this.humG.connect(this.master);
   },
+  muted: localStorage.getItem('rt-muted') === '1',
+  setMuted(m) { this.muted = m; localStorage.setItem('rt-muted', m ? '1' : '0'); if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.6, this.ctx.currentTime, 0.05); },
+  hum(speed, charge, on) {
+    if (!this.humG) return;
+    const t = this.ctx.currentTime, k = clamp(speed / 18, 0, 1);
+    this.humG.gain.setTargetAtTime(on ? 0.045 + 0.04 * k + 0.05 * charge : 0, t, 0.15);
+    this.humF.frequency.setTargetAtTime(160 + 260 * k + 900 * charge, t, 0.2);
+    this.humO.forEach((o, i) => o.frequency.setTargetAtTime([48, 48.6, 96.3][i] * (1 + 0.25 * k + 0.6 * charge), t, 0.2));
+  },
+  thrust() { this.burst(0.55, 0.32, 1800, 140); this.tone('sawtooth', 90, 45, 0.5, 0.12); },
+  boom() { this.burst(0.9, 0.45, 500, 40); this.tone('sine', 70, 28, 0.8, 0.45); },
   tone(type, f0, f1, dur, vol) {
     const c = this.ctx; if (!c || vol < 0.005) return;
     const t = c.currentTime, o = c.createOscillator(), g = c.createGain();
@@ -430,14 +757,41 @@ function nearestKaiju(maxD) { let best = null, bd = maxD; for (const k of alive(
 function toast(msg, secs = 3) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); toastTimer = secs; }
 
 const fx = {
-  flash: new THREE.MeshBasicMaterial({ color: '#ffe2a0', transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false }),
-  spark: new THREE.MeshBasicMaterial({ color: '#fff6c0' }),
-  spray: new THREE.MeshBasicMaterial({ color: '#cfe8ff', transparent: true, opacity: 0.6, depthWrite: false }),
-  smoke: new THREE.MeshLambertMaterial({ color: '#4a4f57', transparent: true, opacity: 0.5, depthWrite: false }),
+  flash: new THREE.MeshBasicMaterial({ color: HDR('#ffe2a0', 2.2), transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false }),
+  spark: new THREE.MeshBasicMaterial({ color: HDR('#fff0b8', 3) }),
+  spray: new THREE.MeshStandardMaterial({ color: '#d8e6f0', roughness: 0.3, transparent: true, opacity: 0.6, depthWrite: false }),
+  exhaust: new THREE.MeshBasicMaterial({ color: HDR('#7fd0ff', 1.5), transparent: true, opacity: 0.4, blending: THREE.AdditiveBlending, depthWrite: false }),
+  heat: new THREE.MeshBasicMaterial({ color: '#c8a088', transparent: true, opacity: 0.12, blending: THREE.AdditiveBlending, depthWrite: false }),
 };
+const MAX_PARTICLES = 320;
 function particle(geo, material, pos, vel, life, size, o = {}) {
-  const m = new THREE.Mesh(geo, material); m.position.copy(pos); m.scale.setScalar(size); scene.add(m);
-  particles.push({ m, vel, life, grow: o.grow || 0, grav: o.grav || 0, spin: o.spin || 0 });
+  if (particles.length >= MAX_PARTICLES) { const old = particles.shift(); scene.remove(old.m); if (old.fade) old.m.material.dispose(); }
+  const m = new THREE.Mesh(geo, o.fade ? material.clone() : material); m.position.copy(pos); m.scale.setScalar(size);
+  if (o.rot) m.rotation.copy(o.rot);
+  scene.add(m);
+  particles.push({ m, vel, life, life0: life, grow: o.grow || 0, grav: o.grav || 0, spin: o.spin || 0, fade: o.fade ? m.material.opacity : 0 });
+}
+// expanding energy ring: on heavy hits, ion blasts, thruster lunges and kaiju landings
+const ringGeo = new THREE.RingGeometry(0.82, 1, 48);
+function shockwave(pos, color, size, facing) {
+  const material = new THREE.MeshBasicMaterial({ color: HDR(color, 2.5), transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  const rot = facing ? new THREE.Euler(0, Math.atan2(facing.x, facing.z), 0) : new THREE.Euler(-Math.PI / 2, 0, 0);
+  particle(ringGeo, material, pos, new V3(), 0.5, size * 0.3, { grow: size * 4, fade: true, rot });
+  material.dispose();   // particle() made its own clone
+}
+// thruster exhaust from the Titan's back
+const _tp = new V3();
+function exhaust(rate, burst) {
+  if (Math.random() > rate) return;
+  P.m.root.updateMatrixWorld();
+  for (const tip of P.m.thrusters) {
+    tip.getWorldPosition(_tp);
+    // vents fire back and up (up keeps the plume out of the over-the-shoulder camera)
+    const back = new V3(-Math.sin(P.yaw), 0, -Math.cos(P.yaw));
+    const v = back.multiplyScalar(burst ? rnd(14, 22) : rnd(5, 9)).add(new V3(rnd(-2, 2), burst ? rnd(16, 26) : rnd(6, 10), rnd(-2, 2)));
+    particle(sphGeo, fx.exhaust, _tp.clone(), v, burst ? 0.4 : 0.3, burst ? rnd(0.8, 1.2) : rnd(0.45, 0.7), { grow: burst ? 2.5 : 1.5, fade: true });
+    if (burst && Math.random() < 0.4) particle(sphGeo, fx.heat, _tp.clone(), v.clone().multiplyScalar(0.6), 0.6, 1.2, { grow: 4, fade: true });
+  }
 }
 function impact(pos, size, color) {
   particle(sphGeo, fx.flash, pos, new V3(), 0.18, size, { grow: size * 10 });
@@ -468,6 +822,7 @@ function startAct(name) {
   const gap = k ? dist2D(k.pos, P.pos) - k.r - (A.reach - 4) : 0;
   P.act = { name, A, t: 0, hitDone: false, lunge: clamp(gap, 0, 32) };
   if (name === 'sword') { P.m.sword.visible = true; Snd.whoosh(); } else Snd.whoosh();
+  if (P.act.lunge > 4) { Snd.thrust(); exhaust(1, true); shockwave(P.pos.clone().setY(Math.max(P.pos.y, WATER_Y) + 1), '#8fdcff', 14); }
 }
 function pressPunch() {
   if (P.dead || P.stun > 0) return;
@@ -489,6 +844,7 @@ function resolveHit(A) {
       hurtKaiju(k, A.dmg * P.dmgMul, dir.multiplyScalar(A.kb), A.stun);
       const hp = center(k).lerp(center(P), 0.45);
       impact(hp, A === ACTS.sword ? 4 : 3, A === ACTS.sword ? '#bff2ff' : null);
+      if (A === ACTS.upper || A === ACTS.sword) shockwave(hp, A === ACTS.sword ? '#9fe8ff' : '#ffb060', 16, dir);
       any = true;
     }
   }
@@ -498,7 +854,7 @@ function updateAct(dt) {
   const a = P.act; if (!a) return;
   a.t += dt;
   const p = a.t / a.A.dur;
-  if (a.lunge > 0 && p < a.A.hit) { const step = a.lunge * dt / (a.A.hit * a.A.dur); P.pos.x += Math.sin(P.yaw) * step; P.pos.z += Math.cos(P.yaw) * step; }
+  if (a.lunge > 0 && p < a.A.hit) { const step = a.lunge * dt / (a.A.hit * a.A.dur); P.pos.x += Math.sin(P.yaw) * step; P.pos.z += Math.cos(P.yaw) * step; if (a.lunge > 4) exhaust(0.35, true); }
   if (!a.hitDone && p >= a.A.hit) { a.hitDone = true; resolveHit(a.A); }
   if (p >= 1) {
     if (a.name === 'sword') P.m.sword.visible = false;
@@ -517,8 +873,9 @@ function fireBlast() {
   const k = nearestKaiju(260);
   const dir = k ? center(k).sub(from).normalize() : new V3(Math.sin(P.yaw), 0, Math.cos(P.yaw));
   const size = 1.5 + ch * 3;
-  const m = new THREE.Mesh(sphGeo, new THREE.MeshBasicMaterial({ color: '#c9a8ff' })); m.scale.setScalar(size); m.position.copy(from); scene.add(m);
-  const glowM = new THREE.Mesh(sphGeo, new THREE.MeshBasicMaterial({ color: '#7a4dff', transparent: true, opacity: 0.4, blending: THREE.AdditiveBlending, depthWrite: false })); glowM.scale.setScalar(2); m.add(glowM);
+  const m = new THREE.Mesh(sphGeo, new THREE.MeshBasicMaterial({ color: HDR('#d9c2ff', 4) })); m.scale.setScalar(size); m.position.copy(from); scene.add(m);
+  const glowM = new THREE.Mesh(sphGeo, new THREE.MeshBasicMaterial({ color: HDR('#7a4dff', 2), transparent: true, opacity: 0.4, blending: THREE.AdditiveBlending, depthWrite: false })); glowM.scale.setScalar(2); m.add(glowM);
+  shockwave(from, '#b48cff', 6 + ch * 8, dir);
   shots.push({ m, pos: from.clone(), dir, speed: 130, life: 3, mine: true, dmg: (16 + ch * 40) * P.dmgMul, size, target: k });
   Snd.zap(); shake = Math.max(shake, 0.3);
 }
@@ -546,7 +903,7 @@ function hurtPlayer(dmg, fromPos, kbStr) {
 
 // ---------------------------------------------------------------- kaiju logic
 function spawnKaiju(type, x, z) {
-  const T = KTYPES[type], m = buildKaiju(T);
+  const T = KTYPES[type], m = DEMON ? buildKaijuGLB(T) : buildKaiju(T);
   const k = {
     type, T, m, pos: new V3(x, -20 * T.s, z), yaw: Math.atan2(P.pos.x - x, P.pos.z - z), hp: T.hp * D.kHp, maxHp: T.hp * D.kHp,
     r: 3.2 * T.s, cy: 5 * T.s, alive: true, state: 'rise', t: 0, atk: null, cool: rnd(1, 2), stun: 0, kb: new V3(), phase: 0, lastStep: 0, dying: 0,
@@ -563,6 +920,7 @@ function hurtKaiju(k, dmg, kb, stun) {
   if (k.hp <= 0) {
     k.alive = false; k.dying = 3; P.kills++;
     impact(center(k), 3 * k.T.s, k.T.glow);
+    shockwave(center(k), k.T.glow, 10 * k.T.s);
     Snd.roar(k.pos);
     if (k.type === 'boss') { bossBeaten = true; toast('LEVIATHAN DEFEATED! The city is safe!', 5); }
   }
@@ -581,7 +939,8 @@ function kaijuAttack(k) {
 function updateKaiju(k, dt) {
   const T = k.T, m = k.m;
   if (!k.alive) {
-    k.dying -= dt; k.pos.y -= 5 * dt; m.root.rotation.z += 0.25 * dt;
+    k.dying -= dt; k.pos.y -= (m.glb ? 2.5 : 5) * dt;
+    if (m.glb) { kAnim(m, 'dead', 1, true); m.mixer.update(dt); } else m.root.rotation.z += 0.25 * dt;
     setKaijuGlow(m, m.baseGlow.clone().multiplyScalar(Math.random() < 0.5 ? 0.2 : 1));
     if (Math.random() < 0.3) particle(sphGeo, new THREE.MeshBasicMaterial({ color: T.glow, transparent: true, opacity: 0.7 }), center(k).add(new V3(rnd(-1, 1), rnd(-1, 1), rnd(-1, 1)).multiplyScalar(k.r)), new V3(0, rnd(4, 10), 0), 1, rnd(0.5, 1.2) * T.s);
     m.root.position.copy(k.pos);
@@ -595,7 +954,8 @@ function updateKaiju(k, dt) {
     k.pos.y = Math.min(g, k.pos.y + 7 * dt * T.s);
     m.jaw.rotation.x = 0.5;
     if (Math.random() < 0.4) splash(k.pos, 3 * T.s);
-    if (k.pos.y >= g) { k.state = 'hunt'; m.jaw.rotation.x = 0; }
+    if (k.pos.y >= g) { k.state = 'hunt'; m.jaw.rotation.x = 0; shockwave(new V3(k.pos.x, WATER_Y + 0.5, k.pos.z), T.glow, 12 * T.s); Snd.boom(); shake = Math.max(shake, 0.5 * Snd.vol(k.pos)); }
+    if (m.glb) { kAnim(m, 'roar'); m.mixer.update(dt); }
     m.root.position.copy(k.pos); m.root.rotation.y = k.yaw;
     return;
   }
@@ -620,7 +980,7 @@ function updateKaiju(k, dt) {
         a.hit = true; m.root.updateMatrixWorld();
         const from = m.jaw.getWorldPosition(new V3());
         const dir = center(P).sub(from).normalize();
-        const s = new THREE.Mesh(sphGeo, new THREE.MeshBasicMaterial({ color: T.glow })); s.scale.setScalar(1.4 * T.s / 2); s.position.copy(from); scene.add(s);
+        const s = new THREE.Mesh(sphGeo, new THREE.MeshBasicMaterial({ color: HDR(T.glow, 3) })); s.scale.setScalar(1.4 * T.s / 2); s.position.copy(from); scene.add(s);
         shots.push({ m: s, pos: from, dir, speed: 70, life: 4, mine: false, dmg: T.dmg * 0.8, size: 1.4 * T.s / 2, owner: k });
         Snd.burst(0.5, 0.3 * Snd.vol(k.pos), 1500, 300, 'bandpass');
       }
@@ -656,6 +1016,16 @@ function updateKaiju(k, dt) {
   k.pos.y = groundAt(k.pos.x, k.pos.z);
   k.phase += Math.abs(speed) * dt * 0.35 / T.s;
   legAnim(m, k.phase, clamp(Math.abs(speed) / 6, 0, 1), KAIJU_HIP);
+  if (m.glb) {   // pick the demon's animation from what the kaiju is doing
+    if (k.stun > 0) kAnim(m, 'stun');
+    else if (k.atk) {
+      const a = k.atk, act = m.actions[a.kind];
+      if (a.kind === 'charge') kAnim(m, 'charge', a.t < a.wind ? 0.4 : 1.5);
+      else if (act) kAnim(m, a.kind, (a.kind === 'spit' ? 0.6 : 0.55) * act.getClip().duration / (a.wind + a.dur * 0.3), true);   // strike lands when the hit does
+    } else if (Math.abs(speed) > 1) kAnim(m, 'walk', clamp(Math.abs(speed) / (8.7 * T.s), 0.5, 2));
+    else kAnim(m, 'idle');
+    m.mixer.update(dt);
+  }
   m.tail.forEach((s, i) => { s.rotation.y = Math.sin(clock * 2.2 - i * 0.7) * 0.22; s.rotation.x = -0.09; });
   const st = Math.sign(Math.sin(k.phase * 2));
   if (st !== k.lastStep && Math.abs(speed) > 2) { k.lastStep = st; const v = Snd.vol(k.pos); Snd.step(0.25 * v); if (inWater(k.pos.x, k.pos.z)) splash(k.pos, 2 * T.s); shake = Math.max(shake, 0.25 * v * T.s / 3); }
@@ -676,7 +1046,7 @@ function updateShots(dt) {
     } else if (!P.dead && center(P).distanceTo(s.pos) < P.r * 1.4 + s.size) {
       hurtPlayer(s.dmg, s.owner ? s.owner.pos : s.pos, 10); boom = true;
     }
-    if (boom) { impact(s.pos, s.mine ? 2 + s.size : 2, s.mine ? '#c9a8ff' : null); scene.remove(s.m); shots.splice(i, 1); }
+    if (boom) { impact(s.pos, s.mine ? 2 + s.size : 2, s.mine ? '#c9a8ff' : null); if (s.mine) shockwave(s.pos, '#b48cff', 10 + s.size * 3); scene.remove(s.m); shots.splice(i, 1); }
   }
 }
 
@@ -759,12 +1129,18 @@ function updatePlayer(dt) {
   P.pos.y = groundAt(P.pos.x, P.pos.z);
   P.energy = Math.min(100, P.energy + 3 * dt);
   P.phase += speed * dt * 0.16;
-  legAnim(P.m, P.phase, clamp(speed / 6, 0, 1), 4.85);
+  legAnim(P.m, P.phase, clamp(speed / 6, 0, 1), P.m.hipY);
   const st = Math.sign(Math.sin(P.phase * 2));
   if (st !== P.lastStep && speed > 2) { P.lastStep = st; Snd.step(0.35); shake = Math.max(shake, 0.15); if (inWater(P.pos.x, P.pos.z)) { splash(P.pos, 3); Snd.splash(); } }
   updateAct(dt);
   poseArms(dt, speed);
   P.m.root.position.copy(P.pos); P.m.root.rotation.y = P.yaw;
+  // reactor spins up in a fight, thrusters idle-puff while walking, hum follows speed and charge
+  const fight = P.act ? 1 : 0;
+  P.m.turbine.rotation.z -= dt * (3 + 9 * P.charging + 7 * fight + speed * 0.2);
+  P.m.reactorLight.intensity = 220 + 80 * Math.sin(clock * 6) + 300 * P.charging;
+  if (speed > 2) exhaust(0.18 * speed / 18, false);
+  Snd.hum(speed, P.charging, true);
 }
 function poseArms(dt, speed) {
   const [R, L] = P.m.arms;   // R = side -1 (sword arm), L = side +1 (blaster arm)
@@ -924,7 +1300,8 @@ function update(dt) {
     const p = particles[i]; p.life -= dt; p.vel.y -= p.grav * dt; p.m.position.addScaledVector(p.vel, dt);
     p.m.rotation.x += p.spin * dt; p.m.rotation.y += p.spin * dt;
     if (p.grow) p.m.scale.setScalar(Math.max(0.01, p.m.scale.x + p.grow * dt));
-    if (p.life <= 0) { scene.remove(p.m); particles.splice(i, 1); }
+    if (p.fade) p.m.material.opacity = p.fade * clamp(p.life / p.life0, 0, 1);
+    if (p.life <= 0) { scene.remove(p.m); if (p.fade) p.m.material.dispose(); particles.splice(i, 1); }
   }
   updatePickups(dt);
   updateWaves(dt);
@@ -932,13 +1309,20 @@ function update(dt) {
 let last = performance.now();
 function frame(nowMs) {
   requestAnimationFrame(frame);
-  let dt = Math.min(0.05, (nowMs - last) / 1000); last = nowMs;
+  const rawDt = (nowMs - last) / 1000;
+  let dt = window.__freeze ? 0 : Math.min(0.05, rawDt); last = nowMs;   // __freeze: test-only freeze frame
+  watchPerf(rawDt);
   if (hitStop > 0) { hitStop -= dt; dt *= 0.08; }
   if (state === 'play') update(dt);
-  else if (state === 'menu') { clock += dt; legAnim(P.m, clock * 1.5, 0.1, 4.85); }
+  else { if (state === 'menu') { clock += dt; legAnim(P.m, clock * 1.5, 0.1, P.m.hipY); P.m.turbine.rotation.z -= dt * 3; } Snd.hum(0, 0, false); }
   updateRain(dt);
+  updateDust(dt);
   updateCamera(dt);
-  renderer.render(scene, camera);
+  // sun and its shadow box follow the Titan; water ripples drift; the Rift pulses
+  sun.position.copy(P.pos).addScaledVector(SUN_DIR, 420); sun.target.position.copy(P.pos);
+  if (waterMat) { waterMat.normalMap.offset.x += dt * 0.012; waterMat.normalMap.offset.y += dt * 0.007; }
+  if (riftMat) riftMat.opacity = 0.6 + 0.3 * Math.sin(clock * 2.2);
+  composer.render();
   if (state === 'play' || state === 'pause' || state === 'map') updateHUD(state === 'play' ? dt : 0);
   if (state === 'map') drawMap();
 }
@@ -977,6 +1361,8 @@ holdButton($('btnBlast'), () => { input.blast = true; }, () => { input.blast = f
 holdButton($('btnBlock'), () => { input.block = true; }, () => { input.block = false; });
 function tap(el, fn) { el.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); fn(); }); }
 tap($('btnMap'), () => openMap()); tap($('btnPause'), () => pause()); tap($('mapOverlay'), () => closeMap());
+const muteLabel = () => { $('btnMute').textContent = Snd.muted ? 'MUTED' : 'SOUND'; $('btnMute').classList.toggle('off', Snd.muted); };
+tap($('btnMute'), () => { Snd.init(); Snd.setMuted(!Snd.muted); muteLabel(); }); muteLabel();
 function openMap() { if (state !== 'play') return; state = 'map'; clearInputs(); $('mapOverlay').classList.remove('hidden'); }
 function closeMap() { if (state !== 'map') return; state = 'play'; $('mapOverlay').classList.add('hidden'); }
 function pause() { if (state !== 'play') return; state = 'pause'; clearInputs(); $('pauseMenu').classList.remove('hidden'); }
@@ -989,6 +1375,7 @@ addEventListener('keydown', (e) => {
   input.keys[e.code] = true;
   if (state === 'play') { if (e.code === 'KeyJ' || e.code === 'Space') pressPunch(); if (e.code === 'KeyK') pressSword(); }
   if (e.code === 'KeyM') state === 'map' ? closeMap() : openMap();
+  if (e.code === 'KeyN') { Snd.init(); Snd.setMuted(!Snd.muted); muteLabel(); }
   if (e.code === 'Escape' || e.code === 'KeyP') { if (state === 'play') pause(); else if (state === 'pause') resume(); }
   if (e.code === 'Space') e.preventDefault();
 });
@@ -1042,4 +1429,4 @@ resetPlayer();
 requestAnimationFrame(frame);
 
 // test hook for automated checks
-window.__RT = { P, input, get kaiju() { return kaiju; }, get state() { return state; }, get wave() { return wave; }, spawnKaiju, pressPunch, pressSword, hurtKaiju, groundAt };
+window.__RT = { P, input, Q, renderer, scene, camera, get particles() { return particles; }, get kaiju() { return kaiju; }, get state() { return state; }, get wave() { return wave; }, spawnKaiju, pressPunch, pressSword, hurtKaiju, groundAt };

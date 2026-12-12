@@ -718,6 +718,33 @@ const Snd = {
     const waves = loop('lowpass', 420, 0.7, 0.05);
     const lfo = c.createOscillator(), lg = c.createGain(); lfo.frequency.value = 0.11; lg.gain.value = 0.035; lfo.connect(lg); lg.connect(waves.gain); lfo.start();
     this.nextThunder = c.currentTime + 8 + Math.random() * 10;
+    this.loadSfx();
+  },
+  // ---- recorded effects (CC0 packs baked by tools/build_sfx.py); the synth versions below are the fallback
+  SFX: { step: 4, kstep: 3, punch: 3, uppercut: 1, swordOn: 1, slash: 2, blast: 1, block: 1, hurt: 1, boom: 1, thunder: 1, thrust: 1, hum: 1, charge: 1, roar_crawler: 2, roar_brute: 2, roar_spitter: 2, roar_boss: 2 },
+  buf: {},
+  loadSfx() {
+    for (const [n, count] of Object.entries(this.SFX)) for (let i = 0; i < count; i++) {
+      fetch('sfx/' + (count > 1 ? n + i : n) + '.m4a').then((r) => r.arrayBuffer()).then((a) => this.ctx.decodeAudioData(a)).then((b) => {
+        (this.buf[n] ||= []).push(b);
+        if (n === 'hum' || n === 'charge') this.startLoop(n, b);
+      }).catch(() => {});
+    }
+  },
+  play(n, o = {}) {
+    const list = this.buf[n]; if (!list || !list.length || (o.vol ?? 1) < 0.01) return false;
+    const c = this.ctx, s = c.createBufferSource(), g = c.createGain();
+    s.buffer = list[Math.floor(Math.random() * list.length)];
+    s.playbackRate.value = (o.rate || 1) * (1 + (Math.random() - 0.5) * (o.jit ?? 0.1));   // small pitch wobble so repeats don't sound copy-pasted
+    g.gain.value = o.vol ?? 1; s.connect(g); this.out(g, o); s.start(c.currentTime + (o.delay || 0));
+    return true;
+  },
+  // swap the synth hum and charge whine for recorded engine loops once they arrive
+  startLoop(n, b) {
+    const c = this.ctx, s = c.createBufferSource(); s.buffer = b; s.loop = true;
+    if (n === 'hum') { this.humO.forEach((o) => o.stop()); s.connect(this.humF); this.humLoop = s; }
+    else { this.whine.stop(); s.connect(this.whineG); this.chargeLoop = s; }
+    s.start();
   },
   muted: localStorage.getItem('rt-muted') === '1',
   setMuted(m) { this.muted = m; localStorage.setItem('rt-muted', m ? '1' : '0'); if (this.master) this.master.gain.setTargetAtTime(m ? 0 : 0.75, this.ctx.currentTime, 0.05); },
@@ -765,86 +792,102 @@ const Snd = {
   hum(speed, charge, on) {
     if (!this.humG) return;
     const c = this.ctx, t = c.currentTime, k = clamp(speed / 18, 0, 1);
-    this.humG.gain.setTargetAtTime(on ? 0.045 + 0.04 * k + 0.05 * charge : 0, t, 0.15);
-    this.humF.frequency.setTargetAtTime(160 + 260 * k + 900 * charge, t, 0.2);
-    this.humO.forEach((o, i) => o.frequency.setTargetAtTime([48, 48.6, 96.3][i] * (1 + 0.25 * k + 0.6 * charge), t, 0.2));
-    this.whineG.gain.setTargetAtTime(on && charge > 0 ? 0.015 + 0.05 * charge : 0, t, 0.05);
-    this.whine.frequency.setTargetAtTime(260 + 1700 * charge * charge, t, 0.05);
+    if (this.humLoop) {
+      this.humG.gain.setTargetAtTime(on ? 0.16 + 0.12 * k + 0.08 * charge : 0, t, 0.15);
+      this.humF.frequency.setTargetAtTime(700 + 1500 * k + 2500 * charge, t, 0.2);
+      this.humLoop.playbackRate.setTargetAtTime(0.75 + 0.3 * k + 0.3 * charge, t, 0.2);
+    } else {
+      this.humG.gain.setTargetAtTime(on ? 0.045 + 0.04 * k + 0.05 * charge : 0, t, 0.15);
+      this.humF.frequency.setTargetAtTime(160 + 260 * k + 900 * charge, t, 0.2);
+      this.humO.forEach((o, i) => o.frequency.setTargetAtTime([48, 48.6, 96.3][i] * (1 + 0.25 * k + 0.6 * charge), t, 0.2));
+    }
+    if (this.chargeLoop) {
+      this.whineG.gain.setTargetAtTime(on && charge > 0 ? 0.08 + 0.3 * charge : 0, t, 0.05);
+      this.chargeLoop.playbackRate.setTargetAtTime(0.5 + 1.8 * charge * charge, t, 0.05);
+    } else {
+      this.whineG.gain.setTargetAtTime(on && charge > 0 ? 0.015 + 0.05 * charge : 0, t, 0.05);
+      this.whine.frequency.setTargetAtTime(260 + 1700 * charge * charge, t, 0.05);
+    }
     if (t > this.nextThunder) { this.thunder(); this.nextThunder = t + 18 + Math.random() * 25; }
   },
   thunder() {
     const pan = Math.random() * 1.4 - 0.7;
+    if (this.play('thunder', { vol: 0.55, pan, wet: 0.7, jit: 0.25 })) return;
     this.burst(0.4, 0.07, 1400, 300, 'lowpass', { pan, wet: 0.6 });
     this.burst(4, 0.22, 220, 45, 'lowpass', { pan, wet: 0.7, attack: 0.5, delay: 0.25 });
   },
-  // ---- the Titan
+  // ---- the Titan (each one plays the recorded effect if it loaded, else falls back to the synth)
   titanStep(water) {
-    this.tone('sine', 58, 26, 0.45, 0.42, { wet: 0.12 });                                   // weight hitting the ground
-    this.burst(0.2, 0.2, 420, 70, 'lowpass', { wet: 0.12 });
-    this.tone('triangle', 331, 318, 0.18, 0.05, { wet: 0.3, delay: 0.01 });                // metal foot clank (out-of-tune partials sound like steel)
-    this.tone('triangle', 497, 480, 0.13, 0.035, { wet: 0.3, delay: 0.01 });
-    this.tone('sawtooth', 380, 720, 0.22, 0.03, { filter: ['bandpass', 600, 1000, 5], delay: 0.06, attack: 0.04 });   // knee servo
     if (water) this.burst(0.55, 0.22, 2400, 400, 'bandpass', { wet: 0.25 });
+    if (this.play('step', { vol: 0.85, wet: 0.15 })) return;
+    this.tone('sine', 58, 26, 0.45, 0.42, { wet: 0.12 });
+    this.burst(0.2, 0.2, 420, 70, 'lowpass', { wet: 0.12 });
   },
   step(v = 0.3) { this.tone('sine', 60, 30, 0.22, v); this.burst(0.15, v * 0.4, 300, 60); },
-  thrust() { this.burst(0.6, 0.32, 1800, 140, 'lowpass', { wet: 0.3 }); this.tone('sawtooth', 90, 45, 0.5, 0.12, { filter: ['lowpass', 900, 200] }); },
-  whoosh() { this.burst(0.25, 0.25, 700, 2600, 'bandpass', { q: 1.5 }); },
+  thrust() {
+    if (this.play('thrust', { vol: 0.6, wet: 0.3 })) return;
+    this.burst(0.6, 0.32, 1800, 140, 'lowpass', { wet: 0.3 }); this.tone('sawtooth', 90, 45, 0.5, 0.12, { filter: ['lowpass', 900, 200] });
+  },
+  whoosh() { this.burst(0.25, 0.18, 700, 2600, 'bandpass', { q: 1.5 }); },
   punch(big) {
-    this.tone('sine', 140, 42, 0.34, 0.55, { wet: 0.2 });                                   // thump
-    this.burst(0.05, 0.4, 6000, 2500, 'highpass');                                          // crack
+    if (this.play(big ? 'uppercut' : 'punch', { vol: 1, wet: big ? 0.35 : 0.2 })) return;
+    this.tone('sine', 140, 42, 0.34, 0.55, { wet: 0.2 });
+    this.burst(0.05, 0.4, 6000, 2500, 'highpass');
     this.burst(0.28, 0.4, 900, 60, 'lowpass', { wet: 0.2 });
-    [523, 811, 1187].forEach((f, i) => this.tone('triangle', f, f * 0.97, 0.55 - i * 0.12, 0.045, { wet: 0.45 }));   // steel ring
     if (big) this.boom();
   },
   swordOn() {
-    this.tone('sawtooth', 70, 190, 0.5, 0.1, { filter: ['lowpass', 300, 2000, 3], attack: 0.06, wet: 0.3 });   // ignite hum rising
-    this.burst(0.55, 0.12, 5000, 3200, 'highpass', { attack: 0.03 });                        // sizzle
     this.whoosh();
+    if (this.play('swordOn', { vol: 0.75, wet: 0.3 })) return;
+    this.tone('sawtooth', 70, 190, 0.5, 0.1, { filter: ['lowpass', 300, 2000, 3], attack: 0.06, wet: 0.3 });
+    this.burst(0.55, 0.12, 5000, 3200, 'highpass', { attack: 0.03 });
   },
   slash() {
+    if (this.play('slash', { vol: 0.95, wet: 0.25 })) return;
     this.burst(0.35, 0.35, 3000, 600, 'bandpass', { wet: 0.25 });
     this.tone('sawtooth', 900, 260, 0.3, 0.12, { wet: 0.3 });
-    this.burst(0.3, 0.16, 7500, 3500, 'highpass');
     this.tone('sine', 120, 45, 0.25, 0.35);
   },
-  charge() { this.tone('sine', 180, 520, 0.3, 0.07); },
+  charge() { if (!this.chargeLoop) this.tone('sine', 180, 520, 0.3, 0.07); },
   zap() {   // ion blast discharge
+    if (this.play('blast', { vol: 1, wet: 0.4 })) return;
     this.tone('sawtooth', 2000, 140, 0.45, 0.2, { wet: 0.4 });
     this.tone('sine', 95, 28, 0.9, 0.55, { wet: 0.4 });
     this.burst(0.65, 0.35, 2500, 120, 'lowpass', { wet: 0.5 });
-    this.burst(0.15, 0.22, 8000, 3000, 'highpass');
   },
-  clang() {   // block: hydraulic hiss and a big steel clang
+  clang() {   // block
+    if (this.play('block', { vol: 0.9, wet: 0.4 })) return;
     this.burst(0.45, 0.2, 7000, 2500, 'highpass', { attack: 0.01 });
-    [620, 934, 1408, 2050].forEach((f, i) => this.tone('triangle', f, f * 0.98, 0.75 - i * 0.12, 0.09 - i * 0.015, { wet: 0.4 }));
     this.tone('sine', 110, 55, 0.22, 0.3);
   },
   hurt() {
-    this.tone('square', 170, 70, 0.25, 0.12, { filter: ['lowpass', 1200, 400] });
+    if (this.play('hurt', { vol: 0.95, wet: 0.2 })) return;
     this.burst(0.35, 0.4, 1100, 70, 'lowpass', { wet: 0.2 });
     this.tone('sine', 90, 35, 0.4, 0.4);
-    this.burst(0.2, 0.14, 2600, 1200, 'bandpass', { q: 3 });                                  // armor crunch
   },
   // ---- kaiju and the world
   boom(p) {
     const v = p ? this.vol(p) : 1, pan = p ? this.pan(p) : 0;
+    if (this.play('boom', { vol: 0.9 * v, pan, wet: 0.5 })) return;
     this.burst(1.0, 0.45 * v, 600, 40, 'lowpass', { wet: 0.5, pan });
     this.tone('sine', 70, 26, 1.0, 0.5 * v, { wet: 0.4, pan });
   },
   kStep(p, s) {
     const v = this.vol(p), pan = this.pan(p);
+    if (this.play('kstep', { vol: 0.9 * v, pan, wet: 0.3, rate: clamp(1.2 - 0.15 * s, 0.7, 1.1) })) return;
     this.tone('sine', 50 / Math.sqrt(s), 22, 0.6, 0.4 * v, { pan, wet: 0.25 });
     this.burst(0.35, 0.22 * v, 260, 40, 'lowpass', { pan, wet: 0.25 });
   },
-  // each kaiju type has its own voice: [pitch Hz, length s, vibrato depth, vibrato speed]
+  // synth fallback voices: [pitch Hz, length s, vibrato depth, vibrato speed]
   ROARS: { crawler: [175, 1.2, 0.08, 9], brute: [95, 1.7, 0.05, 6], spitter: [130, 1.5, 0.12, 13], boss: [60, 2.6, 0.045, 4.5] },
   roar(p, type) {
-    const v = this.vol(p) * (type === 'boss' ? 1.9 : 1.5); if (v < 0.03) return;
+    const base = this.vol(p);
+    if (this.play('roar_' + type, { vol: Math.min(1, base * (type === 'boss' ? 1.3 : 1.1)), pan: this.pan(p), wet: 0.45, jit: 0.08 })) return;
+    const v = base * (type === 'boss' ? 1.9 : 1.5); if (v < 0.03) return;
     const [f, dur, vib, rate] = this.ROARS[type] || this.ROARS.brute, o = { pan: this.pan(p), wet: 0.45, attack: 0.12 };
     this.tone('sawtooth', f, f * 0.6, dur, 0.3 * v, { ...o, vib, vibRate: rate, filter: ['bandpass', 380, 260, 2.5, 950] });
     this.tone('sawtooth', f * 1.51, f * 0.85, dur, 0.14 * v, { ...o, vib: vib * 1.4, vibRate: rate * 1.3, filter: ['bandpass', 500, 300, 3, 1300] });
-    this.tone('square', f / 2, f * 0.3, dur, 0.12 * v, { ...o, filter: ['lowpass', 300, 150] });
-    this.burst(dur, 0.25 * v, 1400, 250, 'bandpass', { ...o, attack: 0.08 });               // breath
+    this.burst(dur, 0.25 * v, 1400, 250, 'bandpass', { ...o, attack: 0.08 });
   },
   splash(v = 0.2) { this.burst(0.45, v, 2500, 500, 'bandpass', { wet: 0.2 }); },
   pickup() { [523, 659, 784].forEach((f, i) => this.tone('triangle', f, f, 0.14, 0.2, { delay: i * 0.08, wet: 0.3 })); },
